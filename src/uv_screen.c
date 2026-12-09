@@ -94,6 +94,46 @@ static void free_cached_tile(gpointer data)
     }
 }
 
+static void mark_damage(UvScreenRenderer *r, int x, int y, int w, int h)
+{
+    if (!r || w <= 0 || h <= 0) return;
+    int x1 = x < 0 ? 0 : x;
+    int y1 = y < 0 ? 0 : y;
+    int x2 = (x > r->width - w) ? r->width : (x + w);
+    int y2 = (y > r->height - h) ? r->height : (y + h);
+    if (x1 >= x2 || y1 >= y2) return;
+
+    if (!r->has_damage) {
+        r->damage_x1 = x1;
+        r->damage_y1 = y1;
+        r->damage_x2 = x2;
+        r->damage_y2 = y2;
+        r->has_damage = true;
+    } else {
+        if (x1 < r->damage_x1) r->damage_x1 = x1;
+        if (y1 < r->damage_y1) r->damage_y1 = y1;
+        if (x2 > r->damage_x2) r->damage_x2 = x2;
+        if (y2 > r->damage_y2) r->damage_y2 = y2;
+    }
+}
+
+bool uv_screen_take_damage(UvScreenRenderer *r, int *out_x, int *out_y, int *out_w, int *out_h)
+{
+    if (!r) return false;
+    g_mutex_lock(&r->mutex);
+    if (!r->has_damage) {
+        g_mutex_unlock(&r->mutex);
+        return false;
+    }
+    if (out_x) *out_x = r->damage_x1;
+    if (out_y) *out_y = r->damage_y1;
+    if (out_w) *out_w = r->damage_x2 - r->damage_x1;
+    if (out_h) *out_h = r->damage_y2 - r->damage_y1;
+    r->has_damage = false;
+    g_mutex_unlock(&r->mutex);
+    return true;
+}
+
 UvScreenRenderer *uv_screen_renderer_new(const UvScreenInit *init, const char *custom_dict_path)
 {
     if (!init || init->width <= 0 || init->height <= 0 ||
@@ -146,6 +186,7 @@ UvScreenRenderer *uv_screen_renderer_new(const UvScreenInit *init, const char *c
         ZSTD_DCtx_loadDictionary(r->zstd_dctx, r->dict_data, r->dict_size);
     }
 
+    mark_damage(r, 0, 0, r->width, r->height);
     return r;
 }
 
@@ -176,6 +217,15 @@ void uv_screen_renderer_free(UvScreenRenderer *r)
         g_queue_free(r->cache_order);
         r->cache_order = NULL;
     }
+    g_free(r->raw_buf);
+    r->raw_buf = NULL;
+    r->raw_buf_cap = 0;
+    g_free(r->rect_buf);
+    r->rect_buf = NULL;
+    r->rect_buf_cap = 0;
+    g_free(r->atlas_buf);
+    r->atlas_buf = NULL;
+    r->atlas_buf_cap = 0;
     g_mutex_unlock(&r->mutex);
 
     g_mutex_clear(&r->mutex);
@@ -313,6 +363,7 @@ static void temp_to_main(UvScreenRenderer *r, int64_t temp_x, int64_t temp_y, co
             dst[col] = rgb555_to_xrgb8888(src[col]);
         }
     }
+    mark_damage(r, dx, dy, w, h);
 }
 
 static void main_to_temp(UvScreenRenderer *r, const UvRect *rect, int64_t temp_x, int64_t temp_y)
@@ -410,19 +461,17 @@ static void uv_jpeg_error_exit(j_common_ptr cinfo)
     longjmp(err->setjmp_buffer, 1);
 }
 
-static bool decode_jpeg_atlas(const uint8_t *data, size_t len, UvAtlas *atlas)
+static bool decode_jpeg_atlas(UvScreenRenderer *r, const uint8_t *data, size_t len, UvAtlas *atlas)
 {
-    if (!data || !atlas || len < 2 || data[0] != 0xFF || data[1] != 0xD8) return false;
+    if (!r || !data || !atlas || len < 2 || data[0] != 0xFF || data[1] != 0xD8) return false;
 
     struct jpeg_decompress_struct cinfo;
     UvJpegErrorMgr jerr;
-    uint32_t * volatile pixels = NULL;
 
     cinfo.err = jpeg_std_error(&jerr.pub);
     jerr.pub.error_exit = uv_jpeg_error_exit;
     if (setjmp(jerr.setjmp_buffer)) {
         jpeg_destroy_decompress(&cinfo);
-        g_free(pixels);
         return false;
     }
 
@@ -434,7 +483,11 @@ static bool decode_jpeg_atlas(const uint8_t *data, size_t len, UvAtlas *atlas)
         return false;
     }
 
+#if defined(JCS_EXTENSIONS) && (G_BYTE_ORDER == G_LITTLE_ENDIAN)
+    cinfo.out_color_space = JCS_EXT_BGRX;
+#else
     cinfo.out_color_space = JCS_RGB;
+#endif
     jpeg_calc_output_dimensions(&cinfo);
 
     if (cinfo.output_width == 0 || cinfo.output_height == 0 ||
@@ -444,16 +497,33 @@ static bool decode_jpeg_atlas(const uint8_t *data, size_t len, UvAtlas *atlas)
         return false;
     }
 
-    jpeg_start_decompress(&cinfo);
-
     int w = (int)cinfo.output_width;
     int h = (int)cinfo.output_height;
-    pixels = g_try_malloc((size_t)w * (size_t)h * 4);
-    if (!pixels) {
-        jpeg_destroy_decompress(&cinfo);
-        return false;
+    size_t needed_pixels = (size_t)w * (size_t)h;
+    if (needed_pixels > r->atlas_buf_cap) {
+        uint32_t *resized = g_try_realloc(r->atlas_buf, needed_pixels * sizeof(uint32_t));
+        if (!resized) {
+            jpeg_destroy_decompress(&cinfo);
+            return false;
+        }
+        r->atlas_buf = resized;
+        r->atlas_buf_cap = needed_pixels;
     }
+    uint32_t *pixels = r->atlas_buf;
 
+    jpeg_start_decompress(&cinfo);
+
+#if defined(JCS_EXTENSIONS) && (G_BYTE_ORDER == G_LITTLE_ENDIAN)
+    while (cinfo.output_scanline < cinfo.output_height) {
+        JSAMPROW row_ptrs[16];
+        JDIMENSION count = 0;
+        while (count < 16 && cinfo.output_scanline + count < cinfo.output_height) {
+            row_ptrs[count] = (JSAMPROW)(pixels + (size_t)(cinfo.output_scanline + count) * (size_t)w);
+            count++;
+        }
+        jpeg_read_scanlines(&cinfo, row_ptrs, count);
+    }
+#else
     JSAMPARRAY row_buf = (*cinfo.mem->alloc_sarray)((j_common_ptr)&cinfo, JPOOL_IMAGE, (JDIMENSION)w * 3, 1);
 
     while (cinfo.output_scanline < cinfo.output_height) {
@@ -462,12 +532,13 @@ static bool decode_jpeg_atlas(const uint8_t *data, size_t len, UvAtlas *atlas)
         const uint8_t *src = row_buf[0];
         uint32_t *dst = pixels + (size_t)y * (size_t)w;
         for (int x = 0; x < w; x++) {
-            uint32_t r = src[x * 3];
-            uint32_t g = src[x * 3 + 1];
-            uint32_t b = src[x * 3 + 2];
-            dst[x] = (r << 16) | (g << 8) | b;
+            uint32_t cr = src[x * 3];
+            uint32_t cg = src[x * 3 + 1];
+            uint32_t cb = src[x * 3 + 2];
+            dst[x] = (cr << 16) | (cg << 8) | cb;
         }
     }
+#endif
 
     jpeg_finish_decompress(&cinfo);
     jpeg_destroy_decompress(&cinfo);
@@ -514,7 +585,16 @@ bool uv_screen_apply_frame(UvScreenRenderer *r, const GArray *parts, char **err_
         return false;
     }
     size_t n_main = p1->len / 8;
-    UvRect *main_rects = g_new0(UvRect, n_main);
+    if (n_main > r->rect_buf_cap) {
+        UvRect *resized = g_try_realloc(r->rect_buf, n_main * sizeof(UvRect));
+        if (!resized) {
+            if (err_msg) *err_msg = g_strdup("Out of memory allocating main rectangles");
+            return false;
+        }
+        r->rect_buf = resized;
+        r->rect_buf_cap = n_main;
+    }
+    UvRect *main_rects = r->rect_buf;
     size_t total_decompressed_bytes = 0;
 
     for (size_t i = 0; i < n_main; i++) {
@@ -525,7 +605,6 @@ bool uv_screen_apply_frame(UvScreenRenderer *r, const GArray *parts, char **err_
         main_rects[i].height = uv_read_u16_le(rec + 6);
         size_t rect_bytes = (size_t)main_rects[i].width * (size_t)main_rects[i].height * 2;
         if (rect_bytes > UV_MAX_ZSTD_OUTPUT || total_decompressed_bytes > UV_MAX_ZSTD_OUTPUT - rect_bytes) {
-            g_free(main_rects);
             if (err_msg) *err_msg = g_strdup("Screen frame decompressed size exceeds limit");
             return false;
         }
@@ -538,12 +617,20 @@ bool uv_screen_apply_frame(UvScreenRenderer *r, const GArray *parts, char **err_
 
     if (total_decompressed_bytes > 0) {
         if (!r->dict_data) {
-            g_free(main_rects);
             if (err_msg) *err_msg = g_strdup("8bit.dat dictionary required for screen decompression");
             return false;
         }
 
-        raw_pixels = g_malloc(total_decompressed_bytes);
+        if (total_decompressed_bytes > r->raw_buf_cap) {
+            uint8_t *resized = g_try_realloc(r->raw_buf, total_decompressed_bytes);
+            if (!resized) {
+                if (err_msg) *err_msg = g_strdup("Out of memory allocating screen decompression buffer");
+                return false;
+            }
+            r->raw_buf = resized;
+            r->raw_buf_cap = total_decompressed_bytes;
+        }
+        raw_pixels = r->raw_buf;
         ZSTD_DCtx_reset(r->zstd_dctx, ZSTD_reset_session_only);
 
         ZSTD_inBuffer in_buf = { p2->data, p2->len, 0 };
@@ -551,8 +638,6 @@ bool uv_screen_apply_frame(UvScreenRenderer *r, const GArray *parts, char **err_
 
         size_t ret = ZSTD_decompressStream(r->zstd_dctx, &out_buf, &in_buf);
         if (ZSTD_isError(ret) || out_buf.pos != total_decompressed_bytes) {
-            g_free(main_rects);
-            g_free(raw_pixels);
             if (err_msg) *err_msg = g_strdup("Zstandard decompression length mismatch or error");
             return false;
         }
@@ -623,7 +708,7 @@ bool uv_screen_apply_frame(UvScreenRenderer *r, const GArray *parts, char **err_
     const UvPart *p8 = &g_array_index(parts, UvPart, 8);
     if (p7->len > 0 && p8->len % 8 == 0 && p8->len > 0) {
         UvAtlas atlas;
-        if (decode_jpeg_atlas(p7->data, p7->len, &atlas)) {
+        if (decode_jpeg_atlas(r, p7->data, p7->len, &atlas)) {
             size_t n_aux = p8->len / 8;
             int sy_col = 0;
             int sx_col = 0;
@@ -671,6 +756,7 @@ bool uv_screen_apply_frame(UvScreenRenderer *r, const GArray *parts, char **err_
                             cw <= atlas.width && ch <= atlas.height &&
                             sx_col >= 0 && sx_col <= atlas.width - cw &&
                             sy_col >= 0 && sy_col <= atlas.height - ch) {
+                            int painted_rows = 0;
                             for (int row = clip_top; row < ch; row++) {
                                 int out_y = dest_y + row;
                                 int s_row = atlas.height - 1 - sy_col - row;
@@ -683,7 +769,11 @@ bool uv_screen_apply_frame(UvScreenRenderer *r, const GArray *parts, char **err_
                                         (size_t)out_y * (r->main_stride / 4) +
                                         (size_t)dst_x;
                                     memcpy(dst_line, src_line, (size_t)copy_w * 4);
+                                    painted_rows++;
                                 }
+                            }
+                            if (painted_rows > 0) {
+                                mark_damage(r, dst_x, dst_y, copy_w, painted_rows);
                             }
                         }
                         if (sy_col <= atlas.height - ch) {
@@ -694,7 +784,6 @@ bool uv_screen_apply_frame(UvScreenRenderer *r, const GArray *parts, char **err_
                     }
                 }
             }
-            g_free(atlas.pixels);
         }
     }
 
@@ -776,9 +865,6 @@ bool uv_screen_apply_frame(UvScreenRenderer *r, const GArray *parts, char **err_
     cairo_surface_mark_dirty(r->cairo_surface);
 
     g_mutex_unlock(&r->mutex);
-
-    g_free(main_rects);
-    g_free(raw_pixels);
     return true;
 }
 

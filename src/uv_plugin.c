@@ -11,6 +11,7 @@
  */
 
 #include "uv_plugin.h"
+#include <math.h>
 
 #ifndef _
 #define _(String) (String)
@@ -246,6 +247,33 @@ static uint16_t uv_get_mouse_flags(GdkModifierType state, guint button)
     return flags;
 }
 
+static void paint_letterbox_margins(cairo_t *cr, int win_w, int win_h,
+                                    double ox, double oy, double dw, double dh)
+{
+    cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
+    cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
+    if (oy > 0.0) {
+        cairo_rectangle(cr, 0.0, 0.0, (double)win_w, ceil(oy));
+        cairo_fill(cr);
+    }
+    double bottom = oy + dh;
+    if (bottom < (double)win_h) {
+        double y = floor(bottom);
+        cairo_rectangle(cr, 0.0, y, (double)win_w, (double)win_h - y);
+        cairo_fill(cr);
+    }
+    if (ox > 0.0) {
+        cairo_rectangle(cr, 0.0, 0.0, ceil(ox), (double)win_h);
+        cairo_fill(cr);
+    }
+    double right = ox + dw;
+    if (right < (double)win_w) {
+        double x = floor(right);
+        cairo_rectangle(cr, x, 0.0, (double)win_w - x, (double)win_h);
+        cairo_fill(cr);
+    }
+}
+
 static gboolean remmina_plugin_ultraviewer_on_draw(GtkWidget *widget, cairo_t *cr, gpointer user_data)
 {
     (void)widget;
@@ -260,10 +288,6 @@ static gboolean remmina_plugin_ultraviewer_on_draw(GtkWidget *widget, cairo_t *c
         GtkAllocation a;
         gtk_widget_get_allocation(gpdata->drawing_area, &a);
 
-        /* Fill background with solid black for clean letterbox/pillarbox borders */
-        cairo_set_source_rgb(cr, 0.0, 0.0, 0.0);
-        cairo_paint(cr);
-
         if (scale_mode != REMMINA_PROTOCOL_WIDGET_SCALE_MODE_NONE && gpdata->remote_width > 0 && gpdata->remote_height > 0) {
             double sx = (double)a.width / (double)gpdata->remote_width;
             double sy = (double)a.height / (double)gpdata->remote_height;
@@ -273,14 +297,19 @@ static gboolean remmina_plugin_ultraviewer_on_draw(GtkWidget *widget, cairo_t *c
             double ox = ((double)a.width - dw) / 2.0;
             double oy = ((double)a.height - dh) / 2.0;
 
+            paint_letterbox_margins(cr, a.width, a.height, ox, oy, dw, dh);
+
             cairo_save(cr);
             cairo_translate(cr, ox, oy);
             cairo_scale(cr, scale, scale);
+            cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
             cairo_set_source_surface(cr, r->cairo_surface, 0, 0);
             cairo_pattern_set_filter(cairo_get_source(cr), uv_screen_scale_filter(remmina_plugin_service->pref_get_scale_quality()));
-            cairo_paint(cr);
+            cairo_rectangle(cr, 0, 0, (double)r->width, (double)r->height);
+            cairo_fill(cr);
 
             if (gpdata->show_cursor && gpdata->has_remote_cursor) {
+                cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
                 uv_cursor_draw_remote(gpdata->session->cursor_mgr, cr,
                                       gpdata->remote_cursor_x, gpdata->remote_cursor_y);
             }
@@ -293,10 +322,17 @@ static gboolean remmina_plugin_ultraviewer_on_draw(GtkWidget *widget, cairo_t *c
             if (a.height > gpdata->remote_height) {
                 oy = (double)(a.height - gpdata->remote_height) / 2.0;
             }
+
+            paint_letterbox_margins(cr, a.width, a.height, ox, oy,
+                                    (double)gpdata->remote_width, (double)gpdata->remote_height);
+
+            cairo_set_operator(cr, CAIRO_OPERATOR_SOURCE);
             cairo_set_source_surface(cr, r->cairo_surface, ox, oy);
-            cairo_paint(cr);
+            cairo_rectangle(cr, ox, oy, (double)r->width, (double)r->height);
+            cairo_fill(cr);
 
             if (gpdata->show_cursor && gpdata->has_remote_cursor) {
+                cairo_set_operator(cr, CAIRO_OPERATOR_OVER);
                 uv_cursor_draw_remote(gpdata->session->cursor_mgr, cr,
                                       (int16_t)(gpdata->remote_cursor_x + ox),
                                       (int16_t)(gpdata->remote_cursor_y + oy));
@@ -508,11 +544,115 @@ static void uv_session_connected_cb(UvSession *session, int width, int height, g
     g_idle_add(on_connected_idle, task);
 }
 
+static void queue_remote_damage_area(RemminaPluginUltraviewerData *gpdata,
+                                     int rx, int ry, int rw, int rh)
+{
+    if (rw <= 0 || rh <= 0 || !gpdata->drawing_area) return;
+
+    GtkAllocation a;
+    gtk_widget_get_allocation(gpdata->drawing_area, &a);
+    if (a.width <= 0 || a.height <= 0 || gpdata->remote_width <= 0 || gpdata->remote_height <= 0) {
+        gtk_widget_queue_draw(gpdata->drawing_area);
+        return;
+    }
+
+    RemminaScaleMode scale_mode = remmina_plugin_service->remmina_protocol_widget_get_current_scale_mode(gpdata->gp);
+    double scale = 1.0, ox = 0.0, oy = 0.0;
+    if (scale_mode != REMMINA_PROTOCOL_WIDGET_SCALE_MODE_NONE) {
+        double sx = (double)a.width / (double)gpdata->remote_width;
+        double sy = (double)a.height / (double)gpdata->remote_height;
+        scale = MIN(sx, sy);
+        ox = ((double)a.width - (double)gpdata->remote_width * scale) / 2.0;
+        oy = ((double)a.height - (double)gpdata->remote_height * scale) / 2.0;
+    } else {
+        if (a.width > gpdata->remote_width) ox = (double)(a.width - gpdata->remote_width) / 2.0;
+        if (a.height > gpdata->remote_height) oy = (double)(a.height - gpdata->remote_height) / 2.0;
+    }
+
+    /* Pad by 4px to cover CAIRO_FILTER_BEST filter taps around scaled edges */
+    int pad = (scale != 1.0) ? 4 : 1;
+    int x1 = (int)floor(ox + (double)rx * scale) - pad;
+    int y1 = (int)floor(oy + (double)ry * scale) - pad;
+    int x2 = (int)ceil(ox + (double)(rx + rw) * scale) + pad;
+    int y2 = (int)ceil(oy + (double)(ry + rh) * scale) + pad;
+
+    if (x1 < 0) x1 = 0;
+    if (y1 < 0) y1 = 0;
+    if (x2 > a.width) x2 = a.width;
+    if (y2 > a.height) y2 = a.height;
+
+    if (x2 > x1 && y2 > y1) {
+        gtk_widget_queue_draw_area(gpdata->drawing_area, x1, y1, x2 - x1, y2 - y1);
+    }
+}
+
 static gboolean on_frame_ready_idle(gpointer user_data)
 {
     RemminaPluginUltraviewerData *gpdata = (RemminaPluginUltraviewerData *)user_data;
     g_atomic_int_set(&gpdata->redraw_pending, 0);
-    gtk_widget_queue_draw(gpdata->drawing_area);
+
+    bool have_rect = false;
+    int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+
+    if (gpdata->session && gpdata->session->renderer) {
+        int dx = 0, dy = 0, dw = 0, dh = 0;
+        if (uv_screen_take_damage(gpdata->session->renderer, &dx, &dy, &dw, &dh)) {
+            have_rect = true;
+            x1 = dx;
+            y1 = dy;
+            x2 = dx + dw;
+            y2 = dy + dh;
+        }
+    }
+
+    if (g_atomic_int_compare_and_exchange(&gpdata->pending_cursor_dirty, 1, 0)) {
+        guint32 packed = (guint32)g_atomic_int_get(&gpdata->pending_cursor_packed);
+        int16_t cx = (int16_t)(packed & 0xFFFF);
+        int16_t cy = (int16_t)((packed >> 16) & 0xFFFF);
+
+        if (gpdata->show_cursor) {
+            if (gpdata->had_prev_cursor) {
+                int ox1 = gpdata->prev_cursor_x - 64;
+                int oy1 = gpdata->prev_cursor_y - 64;
+                int ox2 = gpdata->prev_cursor_x + 128;
+                int oy2 = gpdata->prev_cursor_y + 128;
+                if (!have_rect) {
+                    x1 = ox1; y1 = oy1; x2 = ox2; y2 = oy2; have_rect = true;
+                } else {
+                    if (ox1 < x1) x1 = ox1;
+                    if (oy1 < y1) y1 = oy1;
+                    if (ox2 > x2) x2 = ox2;
+                    if (oy2 > y2) y2 = oy2;
+                }
+            }
+            gpdata->remote_cursor_x = cx;
+            gpdata->remote_cursor_y = cy;
+            gpdata->has_remote_cursor = true;
+            gpdata->prev_cursor_x = cx;
+            gpdata->prev_cursor_y = cy;
+            gpdata->had_prev_cursor = true;
+
+            int nx1 = cx - 64;
+            int ny1 = cy - 64;
+            int nx2 = cx + 128;
+            int ny2 = cy + 128;
+            if (!have_rect) {
+                x1 = nx1; y1 = ny1; x2 = nx2; y2 = ny2; have_rect = true;
+            } else {
+                if (nx1 < x1) x1 = nx1;
+                if (ny1 < y1) y1 = ny1;
+                if (nx2 > x2) x2 = nx2;
+                if (ny2 > y2) y2 = ny2;
+            }
+        } else {
+            gpdata->has_remote_cursor = false;
+            gpdata->had_prev_cursor = false;
+        }
+    }
+
+    if (have_rect) {
+        queue_remote_damage_area(gpdata, x1, y1, x2 - x1, y2 - y1);
+    }
     return G_SOURCE_REMOVE;
 }
 
@@ -567,13 +707,9 @@ static void uv_session_cursor_position_cb(UvSession *session, int16_t x, int16_t
     (void)session;
     RemminaPluginUltraviewerData *gpdata = (RemminaPluginUltraviewerData *)user_data;
     if (gpdata) {
-        if (gpdata->show_cursor) {
-            gpdata->remote_cursor_x = x;
-            gpdata->remote_cursor_y = y;
-            gpdata->has_remote_cursor = true;
-        } else {
-            gpdata->has_remote_cursor = false;
-        }
+        guint32 packed = ((guint32)(uint16_t)x) | (((guint32)(uint16_t)y) << 16);
+        g_atomic_int_set(&gpdata->pending_cursor_packed, (gint)packed);
+        g_atomic_int_set(&gpdata->pending_cursor_dirty, 1);
         if (g_atomic_int_compare_and_exchange(&gpdata->redraw_pending, 0, 1)) {
             g_idle_add(on_frame_ready_idle, gpdata);
         }

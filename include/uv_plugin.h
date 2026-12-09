@@ -55,6 +55,11 @@ typedef struct {
     int16_t remote_cursor_x;
     int16_t remote_cursor_y;
     bool has_remote_cursor;
+    int16_t prev_cursor_x;
+    int16_t prev_cursor_y;
+    bool had_prev_cursor;
+    volatile gint pending_cursor_packed;
+    volatile gint pending_cursor_dirty;
 
     /* Pending incoming file transfer confirmation dialogs */
     GList *file_offer_dialogs;

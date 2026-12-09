@@ -68,6 +68,21 @@ typedef struct {
     uint8_t *dict_data;
     size_t dict_size;
 
+    /* Reusable frame scratch buffers */
+    uint8_t *raw_buf;
+    size_t raw_buf_cap;
+    UvRect *rect_buf;
+    size_t rect_buf_cap;
+    uint32_t *atlas_buf;
+    size_t atlas_buf_cap;
+
+    /* Accumulated dirty region in framebuffer coordinates */
+    bool has_damage;
+    int damage_x1;
+    int damage_y1;
+    int damage_x2;
+    int damage_y2;
+
     GMutex mutex;
 } UvScreenRenderer;
 
@@ -79,6 +94,8 @@ cairo_filter_t uv_screen_scale_filter(GdkInterpType quality);
 bool uv_parse_screen_init(const GArray *parts, UvScreenInit *out_init, char **err_msg);
 
 bool uv_screen_apply_frame(UvScreenRenderer *r, const GArray *parts, char **err_msg);
+
+bool uv_screen_take_damage(UvScreenRenderer *r, int *out_x, int *out_y, int *out_w, int *out_h);
 
 bool uv_screen_set_tile_size(UvScreenRenderer *r, const GArray *parts);
 

@@ -595,6 +595,12 @@ static void test_screen_jpeg_atlas_bounds(void)
     UvScreenRenderer *r = uv_screen_renderer_new(&init, NULL);
     assert(r != NULL);
 
+    /* Initial renderer marks full screen dirty */
+    int dx = 0, dy = 0, dw = 0, dh = 0;
+    assert(uv_screen_take_damage(r, &dx, &dy, &dw, &dh));
+    assert(dx == 0 && dy == 0 && dw == 64 && dh == 64);
+    assert(!uv_screen_take_damage(r, &dx, &dy, &dw, &dh));
+
     unsigned char *jpeg_buf = NULL;
     unsigned long jpeg_len = 0;
     encode_solid_jpeg(64, 64, 0xE0, 0x40, 0x20, &jpeg_buf, &jpeg_len);
@@ -623,6 +629,7 @@ static void test_screen_jpeg_atlas_bounds(void)
                              hostile_rects, sizeof(hostile_rects), NULL, 0);
     assert(uv_screen_apply_frame(r, parts, NULL));
     g_array_free(parts, TRUE);
+    assert(!uv_screen_take_damage(r, &dx, &dy, &dw, &dh));
 
     /* Framebuffer must still be completely black (no pixels touched) */
     for (int y = 0; y < r->height; y++) {
@@ -646,6 +653,8 @@ static void test_screen_jpeg_atlas_bounds(void)
     g_array_free(parts, TRUE);
 
     /* Pixel (0,0) and (5,5) must be painted reddish; (6,0) and (0,6) remain black */
+    assert(uv_screen_take_damage(r, &dx, &dy, &dw, &dh));
+    assert(dx == 0 && dy == 0 && dw == 6 && dh == 6);
     uint32_t p00 = r->main_pixels[0];
     uint32_t p55 = r->main_pixels[5 * (r->main_stride / 4) + 5];
     assert(((p00 >> 16) & 0xFF) > 0xB0);
@@ -666,6 +675,7 @@ static void test_screen_jpeg_atlas_bounds(void)
                              valid_rect, sizeof(valid_rect), NULL, 0);
     assert(uv_screen_apply_frame(r, parts, NULL));
     g_array_free(parts, TRUE);
+    assert(!uv_screen_take_damage(r, &dx, &dy, &dw, &dh));
 
     /* 4. Out-of-bounds Part 10 cache additions must be ignored safely */
     uint8_t bad_cache[3 * 12];
@@ -692,6 +702,7 @@ static void test_screen_jpeg_atlas_bounds(void)
     build_screen_frame_parts(parts, 4, NULL, 0, NULL, 0, bad_cache, sizeof(bad_cache));
     assert(uv_screen_apply_frame(r, parts, NULL));
     g_array_free(parts, TRUE);
+    assert(!uv_screen_take_damage(r, &dx, &dy, &dw, &dh));
     assert(g_hash_table_size(r->cache) == 0);
 
     free(jpeg_buf);
