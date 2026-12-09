@@ -13,15 +13,37 @@
 #include "uv_file_transfer.h"
 #include "uv_screen.h"
 
+#include <assert.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <sys/stat.h>
+
+static int g_outbound_count = 0;
+static char g_last_outbound_cmd[256] = { 0 };
+
+static void reset_outbound_capture(void)
+{
+    g_outbound_count = 0;
+    g_last_outbound_cmd[0] = '\0';
+}
+
 void uv_session_queue_outbound(UvSession *session, bool format_flag, const uint8_t *payload, size_t len)
 {
     (void)session;
-    (void)format_flag;
-    (void)payload;
-    (void)len;
+    g_outbound_count++;
+    g_last_outbound_cmd[0] = '\0';
+    if (format_flag && payload && len > 0) {
+        char *utf8 = NULL;
+        if (uv_utf16le_to_utf8(payload, len, &utf8) && utf8) {
+            g_strlcpy(g_last_outbound_cmd, utf8, sizeof(g_last_outbound_cmd));
+            g_free(utf8);
+        }
+    } else if (payload && len > 0) {
+        size_t n = len < sizeof(g_last_outbound_cmd) - 1 ? len : sizeof(g_last_outbound_cmd) - 1;
+        memcpy(g_last_outbound_cmd, payload, n);
+        g_last_outbound_cmd[n] = '\0';
+    }
 }
-#include <assert.h>
-#include <stdio.h>
 
 static void unhex(const char *hex_str, uint8_t *out_bytes, size_t out_len)
 {
@@ -726,6 +748,187 @@ static bool mock_auth_request_cb(UvSession *session, char **out_new_password, gp
     return true;
 }
 
+typedef struct {
+    int offer_calls;
+    char last_id[64];
+    char last_name[256];
+    uint64_t last_size;
+} MockOfferState;
+
+static void mock_ft_offer_cb(const char *transfer_id, const char *file_name,
+                             uint64_t file_size, gpointer user_data)
+{
+    MockOfferState *st = (MockOfferState *)user_data;
+    st->offer_calls++;
+    g_strlcpy(st->last_id, transfer_id, sizeof(st->last_id));
+    g_strlcpy(st->last_name, file_name, sizeof(st->last_name));
+    st->last_size = file_size;
+}
+
+static void feed_ft_offer(UvFileTransferManager *mgr, const char *id, const char *name, double size)
+{
+    uint8_t cmd13[2] = { 13, 0 };
+    uint8_t size_bytes[8];
+    union { double d; uint64_t u; } v;
+    v.d = size;
+    uv_write_u64_le(size_bytes, v.u);
+
+    UvPart p[4] = {
+        { cmd13, sizeof(cmd13) },
+        { (const uint8_t *)id, strlen(id) },
+        { (const uint8_t *)name, strlen(name) },
+        { size_bytes, sizeof(size_bytes) }
+    };
+    GArray *parts = g_array_new(FALSE, FALSE, sizeof(UvPart));
+    g_array_append_vals(parts, p, 4);
+    uv_ft_handle_parts(mgr, parts);
+    g_array_free(parts, TRUE);
+}
+
+static void feed_ft_chunk(UvFileTransferManager *mgr, const char *id, double offset_1_based,
+                          const uint8_t *data, size_t len)
+{
+    uint8_t cmd15[2] = { 15, 0 };
+    uint8_t off_bytes[8];
+    union { double d; uint64_t u; } v;
+    v.d = offset_1_based;
+    uv_write_u64_le(off_bytes, v.u);
+
+    UvPart p[4] = {
+        { cmd15, sizeof(cmd15) },
+        { (const uint8_t *)id, strlen(id) },
+        { off_bytes, sizeof(off_bytes) },
+        { data, len }
+    };
+    GArray *parts = g_array_new(FALSE, FALSE, sizeof(UvPart));
+    g_array_append_vals(parts, p, 4);
+    uv_ft_handle_parts(mgr, parts);
+    g_array_free(parts, TRUE);
+}
+
+static void test_file_transfer_offer_security(void)
+{
+    printf("[*] Testing incoming file offer confirmation, sanitization & bounds...\n");
+
+    /* 1. Filename sanitization */
+    char clean[256];
+    uv_ft_sanitize_filename("../../.bashrc", clean, sizeof(clean));
+    assert(strcmp(clean, "bashrc") == 0);
+    uv_ft_sanitize_filename("C:\\Windows\\..\\..hidden.exe", clean, sizeof(clean));
+    assert(strcmp(clean, "hidden.exe") == 0);
+    uv_ft_sanitize_filename("...", clean, sizeof(clean));
+    assert(strcmp(clean, "received_file") == 0);
+    uv_ft_sanitize_filename("quarterly-report.pdf.exe", clean, sizeof(clean));
+    assert(strcmp(clean, "quarterly-report.pdf.exe") == 0);
+
+    char *tmpdir = g_dir_make_tmp("uv-ft-test-XXXXXX", NULL);
+    assert(tmpdir != NULL);
+
+    /* 2. Fail-closed when no offer callback is installed */
+    reset_outbound_capture();
+    UvFileTransferManager *mgr_no_cb = uv_ft_manager_new(NULL, NULL, NULL);
+    feed_ft_offer(mgr_no_cb, "1001", "quarterly-report.pdf.exe", 4.0);
+    assert(g_outbound_count == 1);
+    assert(strcmp(g_last_outbound_cmd, "16|||1001") == 0);
+    uv_ft_manager_free(mgr_no_cb);
+
+    /* 3. Interactive callback: offer stays pending until accepted/rejected */
+    MockOfferState st;
+    memset(&st, 0, sizeof(st));
+    UvFileTransferManager *mgr = uv_ft_manager_new(NULL, NULL, NULL);
+    uv_ft_manager_set_offer_cb(mgr, mock_ft_offer_cb, &st);
+
+    reset_outbound_capture();
+    feed_ft_offer(mgr, "2002", "..\\evil/.profile", 4.0);
+    assert(st.offer_calls == 1);
+    assert(strcmp(st.last_id, "2002") == 0);
+    assert(strcmp(st.last_name, "profile") == 0);
+    assert(st.last_size == 4);
+    /* Must NOT have sent 14|||2002|||1 before user confirmation */
+    assert(g_outbound_count == 0);
+
+    /* Chunks sent before acceptance must be ignored */
+    const uint8_t payload4[4] = { 'A', 'B', 'C', 'D' };
+    feed_ft_chunk(mgr, "2002", 1.0, payload4, sizeof(payload4));
+    assert(g_outbound_count == 0);
+
+    /* Rejecting sends 16|||2002 */
+    assert(uv_ft_reject_offer(mgr, "2002"));
+    assert(g_outbound_count == 1);
+    assert(strcmp(g_last_outbound_cmd, "16|||2002") == 0);
+
+    /* 4. Accepting writes to chosen path safely and enforces sequential/size bounds */
+    reset_outbound_capture();
+    feed_ft_offer(mgr, "3003", "hello.txt", 4.0);
+    assert(st.offer_calls == 2);
+    assert(g_outbound_count == 0);
+
+    /* Refuse symlink target even with allow_overwrite=true */
+    char *real_target = g_build_filename(tmpdir, "real.txt", NULL);
+    char *link_target = g_build_filename(tmpdir, "link.txt", NULL);
+    assert(g_file_set_contents(real_target, "keep", 4, NULL));
+    assert(symlink(real_target, link_target) == 0);
+    assert(!uv_ft_accept_offer(mgr, "3003", link_target, true));
+    assert(strcmp(g_last_outbound_cmd, "16|||3003") == 0);
+    /* Real target must remain untouched */
+    char *kept = NULL;
+    gsize kept_len = 0;
+    assert(g_file_get_contents(real_target, &kept, &kept_len, NULL));
+    assert(kept_len == 4 && memcmp(kept, "keep", 4) == 0);
+    g_free(kept);
+
+    /* Now accept a fresh offer into a normal destination */
+    reset_outbound_capture();
+    feed_ft_offer(mgr, "4004", "hello.txt", 4.0);
+    char *ok_path = g_build_filename(tmpdir, "hello.txt", NULL);
+    assert(uv_ft_accept_offer(mgr, "4004", ok_path, false));
+    assert(strcmp(g_last_outbound_cmd, "14|||4004|||1") == 0);
+
+    struct stat sb;
+    assert(stat(ok_path, &sb) == 0 && (sb.st_mode & 0777) == 0600);
+
+    feed_ft_chunk(mgr, "4004", 1.0, payload4, sizeof(payload4));
+    assert(strcmp(g_last_outbound_cmd, "21|||4004") == 0);
+
+    char *saved = NULL;
+    gsize saved_len = 0;
+    assert(g_file_get_contents(ok_path, &saved, &saved_len, NULL));
+    assert(saved_len == 4 && memcmp(saved, "ABCD", 4) == 0);
+    g_free(saved);
+
+    /* 5. Oversized / non-sequential chunk aborts transfer and unlinks partial file */
+    reset_outbound_capture();
+    feed_ft_offer(mgr, "5005", "small.bin", 4.0);
+    char *bad_path = g_build_filename(tmpdir, "small.bin", NULL);
+    assert(uv_ft_accept_offer(mgr, "5005", bad_path, false));
+    assert(g_file_test(bad_path, G_FILE_TEST_EXISTS));
+
+    const uint8_t big_chunk[8] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+    feed_ft_chunk(mgr, "5005", 1.0, big_chunk, sizeof(big_chunk));
+    assert(strcmp(g_last_outbound_cmd, "16|||5005") == 0);
+    assert(!g_file_test(bad_path, G_FILE_TEST_EXISTS));
+
+    /* 6. Invalid transfer ID containing delimiter is ignored */
+    reset_outbound_capture();
+    int before_offers = st.offer_calls;
+    feed_ft_offer(mgr, "bad|||id", "x.txt", 4.0);
+    assert(st.offer_calls == before_offers);
+    assert(g_outbound_count == 0);
+
+    uv_ft_manager_free(mgr);
+    unlink(ok_path);
+    unlink(link_target);
+    unlink(real_target);
+    rmdir(tmpdir);
+    g_free(bad_path);
+    g_free(ok_path);
+    g_free(link_target);
+    g_free(real_target);
+    g_free(tmpdir);
+
+    printf("[✓] Incoming file offer confirmation, sanitization & bounds verified.\n");
+}
+
 static void test_auth_retry_callback(void)
 {
     printf("[*] Testing auth retry request callback...\n");
@@ -762,6 +965,7 @@ int main(void)
     test_screen_scale_filter();
     test_screen_jpeg_atlas_bounds();
     test_screen_reinit();
+    test_file_transfer_offer_security();
     test_auth_retry_callback();
 
     printf("=========================================\n");

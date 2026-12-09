@@ -718,9 +718,148 @@ static bool uv_session_captcha_request_cb(UvSession *session, const UvCaptchaCha
     return true;
 }
 
+typedef struct {
+    RemminaProtocolWidget *gp;
+    char transfer_id[64];
+    char file_name[256];
+    uint64_t file_size;
+    bool handled;
+} FileOfferPromptCtx;
+
+static void uv_file_offer_dismiss_all(RemminaPluginUltraviewerData *gpdata)
+{
+    if (!gpdata || !gpdata->file_offer_dialogs) return;
+    GList *copy = g_list_copy(gpdata->file_offer_dialogs);
+    for (GList *l = copy; l; l = l->next) {
+        GtkWidget *dlg = GTK_WIDGET(l->data);
+        FileOfferPromptCtx *ctx = g_object_get_data(G_OBJECT(dlg), "uv-file-offer-ctx");
+        if (ctx) ctx->handled = true;
+        gtk_widget_destroy(dlg);
+    }
+    g_list_free(copy);
+}
+
+static void on_file_offer_dialog_response(GtkDialog *dialog, gint response_id, gpointer user_data)
+{
+    FileOfferPromptCtx *ctx = (FileOfferPromptCtx *)user_data;
+    if (!ctx->handled) {
+        ctx->handled = true;
+        RemminaPluginUltraviewerData *gpdata = GET_PLUGIN_DATA(ctx->gp);
+        if (gpdata && gpdata->session && !gpdata->closed && !gpdata->user_cancelled) {
+            if (response_id == GTK_RESPONSE_ACCEPT) {
+                char *dest = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
+                if (dest && *dest) {
+                    uv_session_accept_file_offer(gpdata->session, ctx->transfer_id, dest, true);
+                } else {
+                    uv_session_reject_file_offer(gpdata->session, ctx->transfer_id);
+                }
+                g_free(dest);
+            } else {
+                uv_session_reject_file_offer(gpdata->session, ctx->transfer_id);
+            }
+        }
+    }
+    gtk_widget_destroy(GTK_WIDGET(dialog));
+}
+
+static void on_file_offer_dialog_destroy(GtkWidget *dialog, gpointer user_data)
+{
+    FileOfferPromptCtx *ctx = (FileOfferPromptCtx *)user_data;
+    RemminaPluginUltraviewerData *gpdata = GET_PLUGIN_DATA(ctx->gp);
+    if (gpdata) {
+        gpdata->file_offer_dialogs = g_list_remove(gpdata->file_offer_dialogs, dialog);
+        if (!ctx->handled && gpdata->session && !gpdata->closed && !gpdata->user_cancelled) {
+            ctx->handled = true;
+            uv_session_reject_file_offer(gpdata->session, ctx->transfer_id);
+        }
+    }
+    g_object_unref(ctx->gp);
+    g_free(ctx);
+}
+
+static gboolean on_file_offer_idle(gpointer user_data)
+{
+    FileOfferPromptCtx *ctx = (FileOfferPromptCtx *)user_data;
+    RemminaPluginUltraviewerData *gpdata = GET_PLUGIN_DATA(ctx->gp);
+    if (!gpdata || gpdata->closed || gpdata->user_cancelled || !gpdata->session) {
+        g_object_unref(ctx->gp);
+        g_free(ctx);
+        return G_SOURCE_REMOVE;
+    }
+
+    GtkWidget *parent = NULL;
+    if (gpdata->drawing_area) {
+        GtkWidget *top = gtk_widget_get_toplevel(gpdata->drawing_area);
+        if (GTK_IS_WINDOW(top)) {
+            parent = top;
+        }
+    }
+
+    GtkWidget *dialog = gtk_file_chooser_dialog_new(
+        _("Incoming File from Partner"),
+        parent ? GTK_WINDOW(parent) : NULL,
+        GTK_FILE_CHOOSER_ACTION_SAVE,
+        _("_Decline"), GTK_RESPONSE_CANCEL,
+        _("_Save"), GTK_RESPONSE_ACCEPT,
+        NULL
+    );
+
+    const char *down_dir = g_get_user_special_dir(G_USER_DIRECTORY_DOWNLOAD);
+    if (down_dir && g_file_test(down_dir, G_FILE_TEST_IS_DIR)) {
+        gtk_file_chooser_set_current_folder(GTK_FILE_CHOOSER(dialog), down_dir);
+    }
+    gtk_file_chooser_set_current_name(GTK_FILE_CHOOSER(dialog), ctx->file_name);
+    gtk_file_chooser_set_do_overwrite_confirmation(GTK_FILE_CHOOSER(dialog), TRUE);
+
+    char *size_str = g_format_size(ctx->file_size);
+    char *markup = g_markup_printf_escaped(
+        _("The remote partner wants to send you <b>%s</b> (%s).\n"
+          "Choose where to save it, or click Decline to reject."),
+        ctx->file_name, size_str);
+    g_free(size_str);
+
+    GtkWidget *info_label = gtk_label_new(NULL);
+    gtk_label_set_markup(GTK_LABEL(info_label), markup);
+    gtk_label_set_line_wrap(GTK_LABEL(info_label), TRUE);
+    gtk_widget_set_halign(info_label, GTK_ALIGN_START);
+    gtk_widget_show(info_label);
+    g_free(markup);
+    gtk_file_chooser_set_extra_widget(GTK_FILE_CHOOSER(dialog), info_label);
+
+    g_object_set_data(G_OBJECT(dialog), "uv-file-offer-ctx", ctx);
+    gpdata->file_offer_dialogs = g_list_prepend(gpdata->file_offer_dialogs, dialog);
+
+    g_signal_connect(dialog, "response", G_CALLBACK(on_file_offer_dialog_response), ctx);
+    g_signal_connect(dialog, "destroy", G_CALLBACK(on_file_offer_dialog_destroy), ctx);
+
+    gtk_widget_show(dialog);
+    return G_SOURCE_REMOVE;
+}
+
+static void uv_session_file_offer_cb(UvSession *session, const char *transfer_id,
+                                     const char *file_name, uint64_t file_size,
+                                     gpointer user_data)
+{
+    (void)session;
+    RemminaPluginUltraviewerData *gpdata = (RemminaPluginUltraviewerData *)user_data;
+    if (!gpdata || !gpdata->gp || gpdata->closed || gpdata->user_cancelled) {
+        if (session) uv_session_reject_file_offer(session, transfer_id);
+        return;
+    }
+
+    FileOfferPromptCtx *ctx = g_new0(FileOfferPromptCtx, 1);
+    ctx->gp = g_object_ref(gpdata->gp);
+    g_strlcpy(ctx->transfer_id, transfer_id, sizeof(ctx->transfer_id));
+    g_strlcpy(ctx->file_name, file_name, sizeof(ctx->file_name));
+    ctx->file_size = file_size;
+    g_idle_add(on_file_offer_idle, ctx);
+}
+
 static void remmina_plugin_ultraviewer_free(RemminaPluginUltraviewerData *gpdata)
 {
     if (!gpdata) return;
+
+    uv_file_offer_dismiss_all(gpdata);
 
     if (gpdata->session) {
         uv_session_free(gpdata->session);
@@ -918,6 +1057,7 @@ static gboolean remmina_plugin_ultraviewer_open_connection(RemminaProtocolWidget
     gpdata->session->on_closed = uv_session_closed_cb;
     gpdata->session->on_auth_request = uv_session_auth_request_cb;
     gpdata->session->on_captcha_request = uv_session_captcha_request_cb;
+    gpdata->session->on_file_offer = uv_session_file_offer_cb;
 
     return uv_session_start(gpdata->session);
 }
@@ -932,6 +1072,7 @@ static gboolean remmina_plugin_ultraviewer_close_connection(RemminaProtocolWidge
     /* If the worker is waiting for the captcha window, dismiss it so the
      * registration loop unblocks. */
     uv_captcha_cancel_dialog(gp);
+    uv_file_offer_dismiss_all(gpdata);
 
     if (gpdata->clipboard_handler) {
         g_signal_handler_disconnect(G_OBJECT(gtk_clipboard_get(GDK_SELECTION_CLIPBOARD)), gpdata->clipboard_handler);

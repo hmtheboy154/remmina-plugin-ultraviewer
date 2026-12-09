@@ -35,6 +35,9 @@ typedef void (*UvSessionClosedCb)(UvSession *session, const char *error_msg, gpo
 typedef bool (*UvSessionAuthRequestCb)(UvSession *session, char **out_new_password, gpointer user_data);
 typedef bool (*UvSessionCaptchaRequestCb)(UvSession *session, const UvCaptchaChallenge *challenge,
                                           char **out_token, gpointer user_data);
+typedef void (*UvSessionFileOfferCb)(UvSession *session, const char *transfer_id,
+                                     const char *file_name, uint64_t file_size,
+                                     gpointer user_data);
 
 struct _UvSession {
     /* Credentials & Connection Params */
@@ -90,6 +93,7 @@ struct _UvSession {
     UvSessionClosedCb on_closed;
     UvSessionAuthRequestCb on_auth_request;
     UvSessionCaptchaRequestCb on_captcha_request;
+    UvSessionFileOfferCb on_file_offer;
     gpointer callback_data;
 };
 
@@ -120,6 +124,11 @@ void uv_session_send_action(UvSession *session, const char *action_code);
 void uv_session_toggle_sound(UvSession *session, bool enabled);
 
 bool uv_session_send_file(UvSession *session, const char *local_path);
+
+bool uv_session_accept_file_offer(UvSession *session, const char *transfer_id,
+                                  const char *dest_path, bool allow_overwrite);
+
+bool uv_session_reject_file_offer(UvSession *session, const char *transfer_id);
 
 bool uv_session_refresh_screen(UvSession *session);
 

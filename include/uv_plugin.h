@@ -55,6 +55,9 @@ typedef struct {
     int16_t remote_cursor_x;
     int16_t remote_cursor_y;
     bool has_remote_cursor;
+
+    /* Pending incoming file transfer confirmation dialogs */
+    GList *file_offer_dialogs;
 } RemminaPluginUltraviewerData;
 
 #define GET_PLUGIN_DATA(gp) ((RemminaPluginUltraviewerData *)g_object_get_data(G_OBJECT(gp), "plugin-data"))

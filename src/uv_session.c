@@ -44,6 +44,17 @@ static void uv_session_on_file_transfer_notice(const char *message, gpointer use
     }
 }
 
+static void uv_session_on_file_offer(const char *transfer_id, const char *file_name,
+                                     uint64_t file_size, gpointer user_data)
+{
+    UvSession *session = (UvSession *)user_data;
+    if (session && session->on_file_offer) {
+        session->on_file_offer(session, transfer_id, file_name, file_size, session->callback_data);
+    } else if (session && session->ft_mgr) {
+        uv_ft_reject_offer(session->ft_mgr, transfer_id);
+    }
+}
+
 UvSession *uv_session_new(const char *partner_id,
                           const char *partner_password,
                           const char *display_name,
@@ -78,6 +89,7 @@ UvSession *uv_session_new(const char *partner_id,
     session->audio = uv_audio_new();
     session->sound_enabled = true;
     session->ft_mgr = uv_ft_manager_new(session, uv_session_on_file_transfer_notice, session);
+    uv_ft_manager_set_offer_cb(session->ft_mgr, uv_session_on_file_offer, session);
 
     if (pipe(session->wake_pipe) == 0) {
         int flags0 = fcntl(session->wake_pipe[0], F_GETFL, 0);
@@ -204,6 +216,19 @@ bool uv_session_send_file(UvSession *session, const char *local_path)
 {
     if (!session || !session->ft_mgr || !local_path) return false;
     return uv_ft_send_file(session->ft_mgr, local_path);
+}
+
+bool uv_session_accept_file_offer(UvSession *session, const char *transfer_id,
+                                  const char *dest_path, bool allow_overwrite)
+{
+    if (!session || !session->ft_mgr) return false;
+    return uv_ft_accept_offer(session->ft_mgr, transfer_id, dest_path, allow_overwrite);
+}
+
+bool uv_session_reject_file_offer(UvSession *session, const char *transfer_id)
+{
+    if (!session || !session->ft_mgr) return false;
+    return uv_ft_reject_offer(session->ft_mgr, transfer_id);
 }
 
 bool uv_session_refresh_screen(UvSession *session)
