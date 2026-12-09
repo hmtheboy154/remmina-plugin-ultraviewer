@@ -504,6 +504,179 @@ static void test_screen_scale_filter(void)
     printf("[✓] Scale quality mapping and downsampling verified.\n");
 }
 
+static void encode_solid_jpeg(int w, int h, uint8_t r, uint8_t g, uint8_t b,
+                              unsigned char **out_buf, unsigned long *out_len)
+{
+    struct jpeg_compress_struct cinfo;
+    struct jpeg_error_mgr jerr;
+    cinfo.err = jpeg_std_error(&jerr);
+    jpeg_create_compress(&cinfo);
+
+    *out_buf = NULL;
+    *out_len = 0;
+    jpeg_mem_dest(&cinfo, out_buf, out_len);
+
+    cinfo.image_width = (JDIMENSION)w;
+    cinfo.image_height = (JDIMENSION)h;
+    cinfo.input_components = 3;
+    cinfo.in_color_space = JCS_RGB;
+    jpeg_set_defaults(&cinfo);
+    jpeg_set_quality(&cinfo, 95, TRUE);
+    jpeg_start_compress(&cinfo, TRUE);
+
+    uint8_t *row = g_malloc((size_t)w * 3);
+    for (int x = 0; x < w; x++) {
+        row[x * 3 + 0] = r;
+        row[x * 3 + 1] = g;
+        row[x * 3 + 2] = b;
+    }
+    while (cinfo.next_scanline < cinfo.image_height) {
+        JSAMPROW row_ptr = row;
+        jpeg_write_scanlines(&cinfo, &row_ptr, 1);
+    }
+    g_free(row);
+    jpeg_finish_compress(&cinfo);
+    jpeg_destroy_compress(&cinfo);
+}
+
+static void build_screen_frame_parts(GArray *parts, int32_t frame_num,
+                                     const uint8_t *jpeg_data, size_t jpeg_len,
+                                     const uint8_t *aux_rects, size_t aux_len,
+                                     const uint8_t *cache_adds, size_t cache_len)
+{
+    static uint8_t cmd1 = 0x01;
+    static uint8_t seq[4];
+    uv_write_u32_le(seq, (uint32_t)frame_num);
+
+    UvPart empty = { NULL, 0 };
+    UvPart p[11];
+    for (int i = 0; i < 11; i++) p[i] = empty;
+    p[0].data = &cmd1; p[0].len = 1;
+    p[4].data = seq; p[4].len = 4;
+    p[7].data = jpeg_data; p[7].len = jpeg_len;
+    p[8].data = aux_rects; p[8].len = aux_len;
+    p[10].data = cache_adds; p[10].len = cache_len;
+    g_array_append_vals(parts, p, 11);
+}
+
+static void test_screen_jpeg_atlas_bounds(void)
+{
+    printf("[*] Testing JPEG atlas bounds & cache addition validation...\n");
+
+    UvScreenInit init;
+    memset(&init, 0, sizeof(init));
+    init.width = 64;
+    init.height = 64;
+    init.tile_size = 16;
+    g_strlcpy(init.version, "6.6.133", sizeof(init.version));
+
+    UvScreenRenderer *r = uv_screen_renderer_new(&init, NULL);
+    assert(r != NULL);
+
+    unsigned char *jpeg_buf = NULL;
+    unsigned long jpeg_len = 0;
+    encode_solid_jpeg(64, 64, 0xE0, 0x40, 0x20, &jpeg_buf, &jpeg_len);
+    assert(jpeg_buf != NULL && jpeg_len > 2);
+
+    /* 1. Completely negative rectangles (reported OOB write PoCs) */
+    uint8_t hostile_rects[3 * 8];
+    /* ax=-4, ay=0, aw=4, ah=4 */
+    uv_write_u16_le(hostile_rects + 0, (uint16_t)(int16_t)-4);
+    uv_write_u16_le(hostile_rects + 2, (uint16_t)(int16_t)0);
+    uv_write_u16_le(hostile_rects + 4, (uint16_t)(int16_t)4);
+    uv_write_u16_le(hostile_rects + 6, (uint16_t)(int16_t)4);
+    /* ax=-256, ay=0, aw=256, ah=16 */
+    uv_write_u16_le(hostile_rects + 8, (uint16_t)(int16_t)-256);
+    uv_write_u16_le(hostile_rects + 10, (uint16_t)(int16_t)0);
+    uv_write_u16_le(hostile_rects + 12, (uint16_t)(int16_t)256);
+    uv_write_u16_le(hostile_rects + 14, (uint16_t)(int16_t)16);
+    /* ax=-1024, ay=-512, aw=512, ah=32 */
+    uv_write_u16_le(hostile_rects + 16, (uint16_t)(int16_t)-1024);
+    uv_write_u16_le(hostile_rects + 18, (uint16_t)(int16_t)-512);
+    uv_write_u16_le(hostile_rects + 20, (uint16_t)(int16_t)512);
+    uv_write_u16_le(hostile_rects + 22, (uint16_t)(int16_t)32);
+
+    GArray *parts = g_array_new(FALSE, FALSE, sizeof(UvPart));
+    build_screen_frame_parts(parts, 1, jpeg_buf, jpeg_len,
+                             hostile_rects, sizeof(hostile_rects), NULL, 0);
+    assert(uv_screen_apply_frame(r, parts, NULL));
+    g_array_free(parts, TRUE);
+
+    /* Framebuffer must still be completely black (no pixels touched) */
+    for (int y = 0; y < r->height; y++) {
+        uint32_t *line = r->main_pixels + (size_t)y * (r->main_stride / 4);
+        for (int x = 0; x < r->width; x++) {
+            assert(line[x] == 0);
+        }
+    }
+
+    /* 2. Partially negative rectangle: ax=-2, ay=-2, aw=8, ah=8 -> clips to [0..6) x [0..6) */
+    uint8_t partial_rect[8];
+    uv_write_u16_le(partial_rect + 0, (uint16_t)(int16_t)-2);
+    uv_write_u16_le(partial_rect + 2, (uint16_t)(int16_t)-2);
+    uv_write_u16_le(partial_rect + 4, (uint16_t)(int16_t)8);
+    uv_write_u16_le(partial_rect + 6, (uint16_t)(int16_t)8);
+
+    parts = g_array_new(FALSE, FALSE, sizeof(UvPart));
+    build_screen_frame_parts(parts, 2, jpeg_buf, jpeg_len,
+                             partial_rect, sizeof(partial_rect), NULL, 0);
+    assert(uv_screen_apply_frame(r, parts, NULL));
+    g_array_free(parts, TRUE);
+
+    /* Pixel (0,0) and (5,5) must be painted reddish; (6,0) and (0,6) remain black */
+    uint32_t p00 = r->main_pixels[0];
+    uint32_t p55 = r->main_pixels[5 * (r->main_stride / 4) + 5];
+    assert(((p00 >> 16) & 0xFF) > 0xB0);
+    assert(((p55 >> 16) & 0xFF) > 0xB0);
+    assert(r->main_pixels[6] == 0);
+    assert(r->main_pixels[6 * (r->main_stride / 4)] == 0);
+
+    /* 3. Corrupt JPEG must not crash/exit the process */
+    const uint8_t bad_jpeg[] = { 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x01, 0xDE, 0xAD };
+    uint8_t valid_rect[8];
+    uv_write_u16_le(valid_rect + 0, 0);
+    uv_write_u16_le(valid_rect + 2, 0);
+    uv_write_u16_le(valid_rect + 4, 8);
+    uv_write_u16_le(valid_rect + 6, 8);
+
+    parts = g_array_new(FALSE, FALSE, sizeof(UvPart));
+    build_screen_frame_parts(parts, 3, bad_jpeg, sizeof(bad_jpeg),
+                             valid_rect, sizeof(valid_rect), NULL, 0);
+    assert(uv_screen_apply_frame(r, parts, NULL));
+    g_array_free(parts, TRUE);
+
+    /* 4. Out-of-bounds Part 10 cache additions must be ignored safely */
+    uint8_t bad_cache[3 * 12];
+    /* x=-4, y=-4, w=8, h=8, hash=1 */
+    uv_write_u16_le(bad_cache + 0, (uint16_t)(int16_t)-4);
+    uv_write_u16_le(bad_cache + 2, (uint16_t)(int16_t)-4);
+    uv_write_u16_le(bad_cache + 4, 8);
+    uv_write_u16_le(bad_cache + 6, 8);
+    uv_write_u32_le(bad_cache + 8, 1);
+    /* x=60, y=60, w=16, h=16, hash=2 */
+    uv_write_u16_le(bad_cache + 12, 60);
+    uv_write_u16_le(bad_cache + 14, 60);
+    uv_write_u16_le(bad_cache + 16, 16);
+    uv_write_u16_le(bad_cache + 18, 16);
+    uv_write_u32_le(bad_cache + 20, 2);
+    /* x=0, y=0, w=-4, h=4, hash=3 */
+    uv_write_u16_le(bad_cache + 24, 0);
+    uv_write_u16_le(bad_cache + 26, 0);
+    uv_write_u16_le(bad_cache + 28, (uint16_t)(int16_t)-4);
+    uv_write_u16_le(bad_cache + 30, 4);
+    uv_write_u32_le(bad_cache + 32, 3);
+
+    parts = g_array_new(FALSE, FALSE, sizeof(UvPart));
+    build_screen_frame_parts(parts, 4, NULL, 0, NULL, 0, bad_cache, sizeof(bad_cache));
+    assert(uv_screen_apply_frame(r, parts, NULL));
+    g_array_free(parts, TRUE);
+    assert(g_hash_table_size(r->cache) == 0);
+
+    free(jpeg_buf);
+    uv_screen_renderer_free(r);
+    printf("[✓] JPEG atlas bounds & cache addition validation verified.\n");
+}
+
 static void test_screen_reinit(void)
 {
     printf("[*] Testing dynamic screen reinitialization...\n");
@@ -587,6 +760,7 @@ int main(void)
     test_captcha_challenge();
     test_lookup_reply_parsing();
     test_screen_scale_filter();
+    test_screen_jpeg_atlas_bounds();
     test_screen_reinit();
     test_auth_retry_callback();
 
