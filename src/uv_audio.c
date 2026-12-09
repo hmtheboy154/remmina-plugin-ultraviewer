@@ -194,7 +194,9 @@ typedef struct {
 struct UvAudio {
     G722Decoder decoder;
     GAsyncQueue *queue;
+    GMutex start_mutex;
     GThread *worker_thread;
+    bool started;
     volatile bool running;
     pa_simple *pa;
 };
@@ -217,17 +219,16 @@ static gpointer audio_playback_worker(gpointer user_data)
     audio->pa = pa;
 
     while (audio->running) {
-        AudioPacket *pkt = (AudioPacket *)g_async_queue_timeout_pop(audio->queue, 200000);
+        AudioPacket *pkt = (AudioPacket *)g_async_queue_pop(audio->queue);
         if (!pkt) continue;
-        if (!audio->running) {
+        if (!audio->running || !pkt->data || pkt->len == 0) {
             g_free(pkt->data);
             g_free(pkt);
-            break;
+            if (!audio->running) break;
+            continue;
         }
 
-        if (pkt->data && pkt->len > 0) {
-            pa_simple_write(pa, pkt->data, pkt->len, &error);
-        }
+        pa_simple_write(pa, pkt->data, pkt->len, &error);
         g_free(pkt->data);
         g_free(pkt);
     }
@@ -238,19 +239,34 @@ static gpointer audio_playback_worker(gpointer user_data)
     return NULL;
 }
 
+static void ensure_audio_started(UvAudio *audio)
+{
+    g_mutex_lock(&audio->start_mutex);
+    if (audio->running && !audio->started) {
+        audio->started = true;
+        audio->worker_thread = g_thread_new("uv_audio", audio_playback_worker, audio);
+    }
+    g_mutex_unlock(&audio->start_mutex);
+}
+
 UvAudio *uv_audio_new(void)
 {
     UvAudio *audio = g_new0(UvAudio, 1);
     g722_init(&audio->decoder);
+    g_mutex_init(&audio->start_mutex);
     audio->queue = g_async_queue_new();
     audio->running = true;
-    audio->worker_thread = g_thread_new("uv_audio", audio_playback_worker, audio);
     return audio;
 }
 
-static void queue_audio_data(UvAudio *audio, const uint8_t *data, size_t len)
+static void queue_audio_data_take(UvAudio *audio, uint8_t *owned_data, size_t len)
 {
-    if (!audio || !audio->running || !data || len == 0) return;
+    if (!audio || !audio->running || !owned_data || len == 0) {
+        g_free(owned_data);
+        return;
+    }
+
+    ensure_audio_started(audio);
 
     /* Drop old audio packets if queue grows over ~250ms (48KB) */
     while (g_async_queue_length(audio->queue) > 8) {
@@ -264,7 +280,7 @@ static void queue_audio_data(UvAudio *audio, const uint8_t *data, size_t len)
     }
 
     AudioPacket *pkt = g_new0(AudioPacket, 1);
-    pkt->data = g_memdup2(data, len);
+    pkt->data = owned_data;
     pkt->len = len;
     g_async_queue_push(audio->queue, pkt);
 }
@@ -283,8 +299,7 @@ void uv_audio_decode_and_play(UvAudio *audio, const uint8_t *g722_data, size_t l
         g722_decode_byte(&audio->decoder, g722_data[idx], &pcm[idx * 2]);
     }
 
-    queue_audio_data(audio, (const uint8_t *)pcm, pcm_bytes);
-    g_free(pcm);
+    queue_audio_data_take(audio, (uint8_t *)pcm, pcm_bytes);
 }
 
 void uv_audio_play_silence(UvAudio *audio, size_t pcm_bytes)
@@ -293,22 +308,24 @@ void uv_audio_play_silence(UvAudio *audio, size_t pcm_bytes)
     if (pcm_bytes > 256 * 1024) pcm_bytes = 256 * 1024;
 
     uint8_t *zeros = g_malloc0(pcm_bytes);
-    queue_audio_data(audio, zeros, pcm_bytes);
-    g_free(zeros);
+    queue_audio_data_take(audio, zeros, pcm_bytes);
 }
 
 void uv_audio_free(UvAudio *audio)
 {
     if (!audio) return;
+
+    g_mutex_lock(&audio->start_mutex);
     audio->running = false;
+    GThread *worker = audio->worker_thread;
+    audio->worker_thread = NULL;
+    g_mutex_unlock(&audio->start_mutex);
 
-    /* Wake worker */
-    AudioPacket *sentinel = g_new0(AudioPacket, 1);
-    g_async_queue_push(audio->queue, sentinel);
-
-    if (audio->worker_thread) {
-        g_thread_join(audio->worker_thread);
-        audio->worker_thread = NULL;
+    if (worker) {
+        /* Wake worker blocked in g_async_queue_pop() */
+        AudioPacket *sentinel = g_new0(AudioPacket, 1);
+        g_async_queue_push(audio->queue, sentinel);
+        g_thread_join(worker);
     }
 
     while (g_async_queue_length(audio->queue) > 0) {
@@ -319,5 +336,6 @@ void uv_audio_free(UvAudio *audio)
         }
     }
     g_async_queue_unref(audio->queue);
+    g_mutex_clear(&audio->start_mutex);
     g_free(audio);
 }

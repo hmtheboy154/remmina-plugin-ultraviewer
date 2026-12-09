@@ -1416,16 +1416,16 @@ static gboolean inject_quick_connect_timer(gpointer user_data)
     for (GList *l = toplevels; l; l = l->next) {
         GtkWidget *win = GTK_WIDGET(l->data);
         if (GTK_IS_WINDOW(win)) {
-            /* Skip window if already inspected and injected */
-            if (g_object_get_data(G_OBJECT(win), "uv-injected")) {
+            /* Skip any realized window already inspected (whether main window or not) */
+            if (g_object_get_data(G_OBJECT(win), "uv-qc-inspected")) {
+                continue;
+            }
+            if (!gtk_widget_get_realized(win)) {
                 continue;
             }
             gboolean found = FALSE;
             find_and_inject_quick_connect(win, &found);
-            if (found) {
-                /* Tag this GtkWindow so we don't re-traverse it while open */
-                g_object_set_data(G_OBJECT(win), "uv-injected", GINT_TO_POINTER(1));
-            }
+            g_object_set_data(G_OBJECT(win), "uv-qc-inspected", GINT_TO_POINTER(1));
         }
     }
     g_list_free(toplevels);
@@ -1460,8 +1460,8 @@ G_MODULE_EXPORT gboolean remmina_plugin_entry(RemminaPluginService *service)
     remmina_plugin_service = service;
     gboolean ok = service->register_plugin((RemminaPlugin *)&remmina_plugin_ultraviewer);
     if (ok) {
-        /* Run every 300ms to detect main window creation (at startup or reopen from tray) */
-        g_timeout_add(300, inject_quick_connect_timer, NULL);
+        /* Coarse 1-second timer to detect main window creation or tray reopen */
+        g_timeout_add_seconds(1, inject_quick_connect_timer, NULL);
     }
     return ok;
 }
