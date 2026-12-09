@@ -97,6 +97,9 @@ bool uv_screen_apply_frame(UvScreenRenderer *r, const GArray *parts, char **err_
 
 bool uv_screen_take_damage(UvScreenRenderer *r, int *out_x, int *out_y, int *out_w, int *out_h);
 
+bool uv_screen_sync_surface(UvScreenRenderer *r, cairo_surface_t **display_surface,
+                            int *out_x, int *out_y, int *out_w, int *out_h);
+
 bool uv_screen_set_tile_size(UvScreenRenderer *r, const GArray *parts);
 
 #endif /* UV_SCREEN_H */

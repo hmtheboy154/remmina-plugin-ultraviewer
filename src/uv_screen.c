@@ -134,6 +134,89 @@ bool uv_screen_take_damage(UvScreenRenderer *r, int *out_x, int *out_y, int *out
     return true;
 }
 
+bool uv_screen_sync_surface(UvScreenRenderer *r, cairo_surface_t **display_surface,
+                            int *out_x, int *out_y, int *out_w, int *out_h)
+{
+    if (!r || !display_surface) return false;
+
+    g_mutex_lock(&r->mutex);
+    if (!r->cairo_surface || !r->main_pixels || r->width <= 0 || r->height <= 0) {
+        g_mutex_unlock(&r->mutex);
+        return false;
+    }
+
+    cairo_surface_t *dst_surf = *display_surface;
+    bool full_copy = false;
+    if (!dst_surf ||
+        cairo_surface_status(dst_surf) != CAIRO_STATUS_SUCCESS ||
+        cairo_image_surface_get_width(dst_surf) != r->width ||
+        cairo_image_surface_get_height(dst_surf) != r->height) {
+        if (dst_surf) {
+            cairo_surface_destroy(dst_surf);
+        }
+        dst_surf = cairo_image_surface_create(CAIRO_FORMAT_RGB24, r->width, r->height);
+        if (!dst_surf || cairo_surface_status(dst_surf) != CAIRO_STATUS_SUCCESS) {
+            if (dst_surf) cairo_surface_destroy(dst_surf);
+            *display_surface = NULL;
+            g_mutex_unlock(&r->mutex);
+            return false;
+        }
+        *display_surface = dst_surf;
+        full_copy = true;
+    }
+
+    if (!full_copy && !r->has_damage) {
+        g_mutex_unlock(&r->mutex);
+        return false;
+    }
+
+    int x1 = full_copy ? 0 : r->damage_x1;
+    int y1 = full_copy ? 0 : r->damage_y1;
+    int x2 = full_copy ? r->width : r->damage_x2;
+    int y2 = full_copy ? r->height : r->damage_y2;
+    if (x1 < 0) x1 = 0;
+    if (y1 < 0) y1 = 0;
+    if (x2 > r->width) x2 = r->width;
+    if (y2 > r->height) y2 = r->height;
+
+    r->has_damage = false;
+
+    if (x1 >= x2 || y1 >= y2) {
+        g_mutex_unlock(&r->mutex);
+        return false;
+    }
+
+    cairo_surface_flush(dst_surf);
+    uint8_t *dst_data = cairo_image_surface_get_data(dst_surf);
+    size_t dst_stride = (size_t)cairo_image_surface_get_stride(dst_surf);
+    const uint8_t *src_data = (const uint8_t *)r->main_pixels;
+
+    if (dst_data && dst_stride >= (size_t)r->width * 4) {
+        if (x1 == 0 && x2 == r->width && dst_stride == r->main_stride) {
+            memcpy(dst_data + (size_t)y1 * dst_stride,
+                   src_data + (size_t)y1 * r->main_stride,
+                   (size_t)(y2 - y1) * dst_stride);
+        } else {
+            size_t row_bytes = (size_t)(x2 - x1) * 4;
+            size_t col_off = (size_t)x1 * 4;
+            for (int y = y1; y < y2; y++) {
+                memcpy(dst_data + (size_t)y * dst_stride + col_off,
+                       src_data + (size_t)y * r->main_stride + col_off,
+                       row_bytes);
+            }
+        }
+        cairo_surface_mark_dirty_rectangle(dst_surf, x1, y1, x2 - x1, y2 - y1);
+    }
+
+    g_mutex_unlock(&r->mutex);
+
+    if (out_x) *out_x = x1;
+    if (out_y) *out_y = y1;
+    if (out_w) *out_w = x2 - x1;
+    if (out_h) *out_h = y2 - y1;
+    return true;
+}
+
 UvScreenRenderer *uv_screen_renderer_new(const UvScreenInit *init, const char *custom_dict_path)
 {
     if (!init || init->width <= 0 || init->height <= 0 ||
@@ -490,8 +573,11 @@ static bool decode_jpeg_atlas(UvScreenRenderer *r, const uint8_t *data, size_t l
 #endif
     jpeg_calc_output_dimensions(&cinfo);
 
+    /* UltraViewer packs JPEG tiles into narrow, tall atlases whose height
+     * routinely exceeds UV_MAX_SCREEN_DIM (e.g. 32x19904 on 1080p/HiDPI hosts).
+     * Allow JPEG's full 16-bit dimension range while bounding total pixels. */
     if (cinfo.output_width == 0 || cinfo.output_height == 0 ||
-        cinfo.output_width > UV_MAX_SCREEN_DIM || cinfo.output_height > UV_MAX_SCREEN_DIM ||
+        cinfo.output_width > UV_MAX_ATLAS_DIM || cinfo.output_height > UV_MAX_ATLAS_DIM ||
         (uint64_t)cinfo.output_width * (uint64_t)cinfo.output_height > UV_MAX_SCREEN_PIXELS) {
         jpeg_destroy_decompress(&cinfo);
         return false;
@@ -521,14 +607,20 @@ static bool decode_jpeg_atlas(UvScreenRenderer *r, const uint8_t *data, size_t l
             row_ptrs[count] = (JSAMPROW)(pixels + (size_t)(cinfo.output_scanline + count) * (size_t)w);
             count++;
         }
-        jpeg_read_scanlines(&cinfo, row_ptrs, count);
+        if (jpeg_read_scanlines(&cinfo, row_ptrs, count) == 0) {
+            jpeg_destroy_decompress(&cinfo);
+            return false;
+        }
     }
 #else
     JSAMPARRAY row_buf = (*cinfo.mem->alloc_sarray)((j_common_ptr)&cinfo, JPOOL_IMAGE, (JDIMENSION)w * 3, 1);
 
     while (cinfo.output_scanline < cinfo.output_height) {
         int y = (int)cinfo.output_scanline;
-        jpeg_read_scanlines(&cinfo, row_buf, 1);
+        if (jpeg_read_scanlines(&cinfo, row_buf, 1) == 0) {
+            jpeg_destroy_decompress(&cinfo);
+            return false;
+        }
         const uint8_t *src = row_buf[0];
         uint32_t *dst = pixels + (size_t)y * (size_t)w;
         for (int x = 0; x < w; x++) {
@@ -643,6 +735,21 @@ bool uv_screen_apply_frame(UvScreenRenderer *r, const GArray *parts, char **err_
         }
     }
 
+    /* Decode JPEG atlas before acquiring r->mutex so display redraws are not
+     * stalled during JPEG decompression and corrupt atlases fail atomically
+     * before mutating main_pixels or poisoning the tile cache. */
+    const UvPart *p7 = &g_array_index(parts, UvPart, 7);
+    const UvPart *p8 = &g_array_index(parts, UvPart, 8);
+    UvAtlas atlas = { 0, 0, NULL };
+    bool has_atlas = false;
+    if (p7->len > 0 && p8->len % 8 == 0 && p8->len > 0) {
+        if (!decode_jpeg_atlas(r, p7->data, p7->len, &atlas)) {
+            if (err_msg) *err_msg = g_strdup("Failed to decode JPEG tile atlas");
+            return false;
+        }
+        has_atlas = true;
+    }
+
     g_mutex_lock(&r->mutex);
 
     /* 1. Scroll */
@@ -704,84 +811,73 @@ bool uv_screen_apply_frame(UvScreenRenderer *r, const GArray *parts, char **err_
     }
 
     /* 4. JPEG atlas tiles */
-    const UvPart *p7 = &g_array_index(parts, UvPart, 7);
-    const UvPart *p8 = &g_array_index(parts, UvPart, 8);
-    if (p7->len > 0 && p8->len % 8 == 0 && p8->len > 0) {
-        UvAtlas atlas;
-        if (decode_jpeg_atlas(r, p7->data, p7->len, &atlas)) {
-            size_t n_aux = p8->len / 8;
-            int sy_col = 0;
-            int sx_col = 0;
-            int tile_sz = r->tile_size > 0 ? r->tile_size : 16;
-            size_t tiles_processed = 0;
-            const size_t max_tiles = (size_t)UV_MAX_SCREEN_PIXELS / 16 + 4096;
+    if (has_atlas) {
+        size_t n_aux = p8->len / 8;
+        int64_t sy_col = 0;
+        size_t col = 0;
+        int tile_sz = r->tile_size > 0 ? r->tile_size : 16;
+        size_t tiles_processed = 0;
+        const size_t max_tiles = (size_t)UV_MAX_SCREEN_PIXELS / 16 + 4096;
 
-            for (size_t i = 0; i < n_aux && tiles_processed < max_tiles; i++) {
-                const uint8_t *rec = p8->data + i * 8;
-                int ax = uv_read_i16_le(rec);
-                int ay = uv_read_i16_le(rec + 2);
-                int aw = uv_read_i16_le(rec + 4);
-                int ah = uv_read_i16_le(rec + 6);
-                if (aw <= 0 || ah <= 0) continue;
+        for (size_t i = 0; i < n_aux && tiles_processed < max_tiles; i++) {
+            const uint8_t *rec = p8->data + i * 8;
+            int ax = uv_read_i16_le(rec);
+            int ay = uv_read_i16_le(rec + 2);
+            int aw = uv_read_i16_le(rec + 4);
+            int ah = uv_read_i16_le(rec + 6);
+            if (aw <= 0 || ah <= 0) continue;
 
-                for (int tx = 0; tx < aw && tiles_processed < max_tiles; tx += tile_sz) {
-                    for (int ty = 0; ty < ah && tiles_processed < max_tiles; ty += tile_sz) {
-                        tiles_processed++;
-                        int cw = (aw - tx < tile_sz) ? (aw - tx) : tile_sz;
-                        int ch = (ah - ty < tile_sz) ? (ah - ty) : tile_sz;
+            for (int tx = 0; tx < aw && tiles_processed < max_tiles; tx += tile_sz) {
+                for (int ty = 0; ty < ah && tiles_processed < max_tiles; ty += tile_sz) {
+                    tiles_processed++;
+                    int cw = (aw - tx < tile_sz) ? (aw - tx) : tile_sz;
+                    int ch = (ah - ty < tile_sz) ? (ah - ty) : tile_sz;
 
-                        if (ch > atlas.height - sy_col) {
-                            if (sx_col <= atlas.width - tile_sz) {
-                                sx_col += tile_sz;
-                            } else {
-                                sx_col = atlas.width;
-                            }
-                            sy_col = 0;
-                        }
+                    if (sy_col > (int64_t)atlas.height - ch) {
+                        col++;
+                        sy_col = 0;
+                    }
+                    int64_t sx64 = (int64_t)col * (int64_t)tile_sz;
 
-                        int dest_x = ax + tx;
-                        int dest_y = ay + ty;
+                    int dest_x = ax + tx;
+                    int dest_y = ay + ty;
 
-                        int clip_left = (dest_x < 0) ? -dest_x : 0;
-                        int clip_top = (dest_y < 0) ? -dest_y : 0;
-                        int dst_x = dest_x + clip_left;
-                        int dst_y = dest_y + clip_top;
-                        int copy_w = cw - clip_left;
-                        if (dst_x < r->width && copy_w > r->width - dst_x) {
-                            copy_w = r->width - dst_x;
-                        }
+                    int clip_left = (dest_x < 0) ? -dest_x : 0;
+                    int clip_top = (dest_y < 0) ? -dest_y : 0;
+                    int dst_x = dest_x + clip_left;
+                    int dst_y = dest_y + clip_top;
+                    int copy_w = cw - clip_left;
+                    if (dst_x < r->width && copy_w > r->width - dst_x) {
+                        copy_w = r->width - dst_x;
+                    }
 
-                        if (copy_w > 0 && dst_x >= 0 && dst_x < r->width &&
-                            dst_y >= 0 && dst_y < r->height &&
-                            cw <= atlas.width && ch <= atlas.height &&
-                            sx_col >= 0 && sx_col <= atlas.width - cw &&
-                            sy_col >= 0 && sy_col <= atlas.height - ch) {
-                            int painted_rows = 0;
-                            for (int row = clip_top; row < ch; row++) {
-                                int out_y = dest_y + row;
-                                int s_row = atlas.height - 1 - sy_col - row;
-                                if (out_y >= 0 && out_y < r->height &&
-                                    s_row >= 0 && s_row < atlas.height) {
-                                    const uint32_t *src_line = atlas.pixels +
-                                        (size_t)s_row * (size_t)atlas.width +
-                                        (size_t)(sx_col + clip_left);
-                                    uint32_t *dst_line = r->main_pixels +
-                                        (size_t)out_y * (r->main_stride / 4) +
-                                        (size_t)dst_x;
-                                    memcpy(dst_line, src_line, (size_t)copy_w * 4);
-                                    painted_rows++;
-                                }
-                            }
-                            if (painted_rows > 0) {
-                                mark_damage(r, dst_x, dst_y, copy_w, painted_rows);
+                    if (copy_w > 0 && dst_x >= 0 && dst_x < r->width &&
+                        dst_y >= 0 && dst_y < r->height &&
+                        cw <= atlas.width && ch <= atlas.height &&
+                        sx64 >= 0 && sx64 <= (int64_t)atlas.width - cw &&
+                        sy_col >= 0 && sy_col <= (int64_t)atlas.height - ch) {
+                        int sx_col = (int)sx64;
+                        int painted_rows = 0;
+                        for (int row = clip_top; row < ch; row++) {
+                            int out_y = dest_y + row;
+                            int64_t s_row = (int64_t)atlas.height - 1 - sy_col - row;
+                            if (out_y >= 0 && out_y < r->height &&
+                                s_row >= 0 && s_row < atlas.height) {
+                                const uint32_t *src_line = atlas.pixels +
+                                    (size_t)s_row * (size_t)atlas.width +
+                                    (size_t)(sx_col + clip_left);
+                                uint32_t *dst_line = r->main_pixels +
+                                    (size_t)out_y * (r->main_stride / 4) +
+                                    (size_t)dst_x;
+                                memcpy(dst_line, src_line, (size_t)copy_w * 4);
+                                painted_rows++;
                             }
                         }
-                        if (sy_col <= atlas.height - ch) {
-                            sy_col += ch;
-                        } else {
-                            sy_col = atlas.height;
+                        if (painted_rows > 0) {
+                            mark_damage(r, dst_x, dst_y, copy_w, painted_rows);
                         }
                     }
+                    sy_col += ch;
                 }
             }
         }
@@ -820,9 +916,14 @@ bool uv_screen_apply_frame(UvScreenRenderer *r, const GArray *parts, char **err_
                 if (tile_len > UV_MAX_CACHE_BYTES) {
                     continue;
                 }
+                /* Preserve native Windows trim timing: do NOT evict down to
+                 * UV_MAX_CACHE_ENTRIES (1000) inside this loop, otherwise a
+                 * hash evicted early in the batch could be re-inserted later
+                 * in the same Part 10 and desynchronize the LRU cache from
+                 * the host. Only enforce the 64 MiB safety budget mid-loop. */
                 while (!g_queue_is_empty(r->cache_order) &&
-                       (g_queue_get_length(r->cache_order) >= UV_MAX_CACHE_ENTRIES ||
-                        r->cache_bytes + tile_len > UV_MAX_CACHE_BYTES)) {
+                       (r->cache_bytes + tile_len > UV_MAX_CACHE_BYTES ||
+                        g_queue_get_length(r->cache_order) >= 65536)) {
                     gpointer oldest_hash = g_queue_pop_head(r->cache_order);
                     UvCachedTile *old_tile = g_hash_table_lookup(r->cache, oldest_hash);
                     if (old_tile) {

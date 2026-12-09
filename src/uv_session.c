@@ -90,6 +90,7 @@ UvSession *uv_session_new(const char *partner_id,
     session->outbound_queue = g_async_queue_new_full(free_outbound_msg);
     session->tx_batch = g_byte_array_sized_new(4096);
     g_mutex_init(&session->input_mutex);
+    g_mutex_init(&session->renderer_mutex);
     session->cursor_mgr = uv_cursor_manager_new();
     session->audio = uv_audio_new();
     session->sound_enabled = true;
@@ -115,10 +116,13 @@ void uv_session_free(UvSession *session)
 
     uv_session_stop(session);
 
+    g_mutex_lock(&session->renderer_mutex);
     if (session->renderer) {
         uv_screen_renderer_free(session->renderer);
         session->renderer = NULL;
     }
+    g_mutex_unlock(&session->renderer_mutex);
+    g_mutex_clear(&session->renderer_mutex);
     if (session->ft_mgr) {
         uv_ft_manager_free(session->ft_mgr);
         session->ft_mgr = NULL;
@@ -312,6 +316,7 @@ bool uv_session_refresh_screen(UvSession *session)
 {
     if (!session || !session->running) return false;
 
+    session->pending_screen_refresh = true;
     char *login_msg = uv_create_login_message(&session->client_ident,
                                               &session->partner_lookup,
                                               session->partner_password,
@@ -324,6 +329,20 @@ bool uv_session_refresh_screen(UvSession *session)
     uv_session_queue_outbound(session, false, (const uint8_t *)login_msg, strlen(login_msg));
     g_free(login_msg);
     return true;
+}
+
+bool uv_session_sync_display_surface(UvSession *session, cairo_surface_t **display_surface,
+                                     int *out_x, int *out_y, int *out_w, int *out_h)
+{
+    if (!session || !display_surface) return false;
+    g_mutex_lock(&session->renderer_mutex);
+    bool updated = false;
+    if (session->renderer) {
+        updated = uv_screen_sync_surface(session->renderer, display_surface,
+                                         out_x, out_y, out_w, out_h);
+    }
+    g_mutex_unlock(&session->renderer_mutex);
+    return updated;
 }
 
 static void append_forward_frame(UvSession *session, bool format_flag,
@@ -602,6 +621,11 @@ static gpointer uv_session_worker(gpointer user_data)
         }
         g_mutex_unlock(&session->input_mutex);
 
+        /* Never sleep in poll() while OpenSSL already holds buffered TLS data */
+        if (uv_tls_has_pending(session->relay_sock) || uv_tls_has_pending(session->cmd_sock)) {
+            poll_timeout_ms = 0;
+        }
+
         poll(pfds, 3, poll_timeout_ms);
         if (!session->running) break;
 
@@ -620,7 +644,7 @@ static gpointer uv_session_worker(gpointer user_data)
         for (int batch = 0;
              batch < 16 && session->running &&
              ((batch == 0 && (pfds[0].revents & POLLIN)) ||
-              (session->relay_sock && SSL_pending(session->relay_sock->ssl) > 0));
+              uv_tls_has_pending(session->relay_sock));
              batch++) {
             uint8_t *payload = NULL;
             size_t payload_len = 0;
@@ -639,10 +663,27 @@ static gpointer uv_session_worker(gpointer user_data)
                             case 0: { /* Screen Initialization */
                                 UvScreenInit init;
                                 if (uv_parse_screen_init(parts, &init, NULL)) {
-                                    if (session->renderer) {
-                                        uv_screen_renderer_free(session->renderer);
+                                    g_mutex_lock(&session->renderer_mutex);
+                                    bool force_reset = session->pending_screen_refresh;
+                                    session->pending_screen_refresh = false;
+                                    if (session->renderer && !force_reset &&
+                                        session->renderer->width == init.width &&
+                                        session->renderer->height == init.height) {
+                                        /* Same geometry: preserve tile cache, update tile size/origins */
+                                        g_mutex_lock(&session->renderer->mutex);
+                                        if (init.tile_size > 0 && init.tile_size <= 255) {
+                                            session->renderer->tile_size = init.tile_size;
+                                        }
+                                        session->renderer->virtual_origin_x = init.virtual_origin_x;
+                                        session->renderer->virtual_origin_y = init.virtual_origin_y;
+                                        g_mutex_unlock(&session->renderer->mutex);
+                                    } else {
+                                        if (session->renderer) {
+                                            uv_screen_renderer_free(session->renderer);
+                                        }
+                                        session->renderer = uv_screen_renderer_new(&init, session->custom_dict_path);
                                     }
-                                    session->renderer = uv_screen_renderer_new(&init, session->custom_dict_path);
+                                    g_mutex_unlock(&session->renderer_mutex);
                                     session->connected = true;
 
                                     /* Ack initialization: send ASCII "17" */
@@ -671,7 +712,8 @@ static gpointer uv_session_worker(gpointer user_data)
                             }
                             case 1: { /* Screen Frame */
                                 if (session->renderer) {
-                                    if (uv_screen_apply_frame(session->renderer, parts, NULL)) {
+                                    char *frame_err = NULL;
+                                    if (uv_screen_apply_frame(session->renderer, parts, &frame_err)) {
                                         /* Ack frame: send ASCII "18" */
                                         uv_session_queue_outbound(session, false, (const uint8_t *)"18", 2);
                                         drain_outbound_queue(session);
@@ -680,6 +722,9 @@ static gpointer uv_session_worker(gpointer user_data)
                                             session->on_frame_ready(session, session->callback_data);
                                         }
                                     } else {
+                                        g_warning("[uv_screen] frame decode failed: %s",
+                                                  frame_err ? frame_err : "unknown error");
+                                        g_free(frame_err);
                                         /* Decode error, still ack to maintain sequence flow */
                                         uv_session_queue_outbound(session, false, (const uint8_t *)"18", 2);
                                         drain_outbound_queue(session);
@@ -815,7 +860,7 @@ static gpointer uv_session_worker(gpointer user_data)
         }
 
         /* Read command socket (drain keepalives) */
-        if (pfds[1].revents & POLLIN) {
+        if ((pfds[1].revents & POLLIN) || uv_tls_has_pending(session->cmd_sock)) {
             uint8_t *cmd_payload = NULL;
             size_t cmd_len = 0;
             if (uv_tls_read_frame(session->cmd_sock, &cmd_payload, &cmd_len, 0, NULL)) {

@@ -68,7 +68,9 @@ struct _UvSession {
     char captcha_token[UV_CAPTCHA_TOKEN_MAX + 1];
 
     /* Subsystems */
+    GMutex renderer_mutex;
     UvScreenRenderer *renderer;
+    volatile bool pending_screen_refresh;
     UvCursorManager *cursor_mgr;
     bool show_cursor;
     UvAudio *audio;
@@ -149,5 +151,8 @@ bool uv_session_accept_file_offer(UvSession *session, const char *transfer_id,
 bool uv_session_reject_file_offer(UvSession *session, const char *transfer_id);
 
 bool uv_session_refresh_screen(UvSession *session);
+
+bool uv_session_sync_display_surface(UvSession *session, cairo_surface_t **display_surface,
+                                     int *out_x, int *out_y, int *out_w, int *out_h);
 
 #endif /* UV_SESSION_H */

@@ -263,6 +263,12 @@ int uv_tls_get_fd(UvTlsSocket *sock)
     return sock ? sock->fd : -1;
 }
 
+bool uv_tls_has_pending(UvTlsSocket *sock)
+{
+    if (!sock || !sock->ssl) return false;
+    return (sock->read_buf_len > sock->read_buf_pos) || (SSL_pending(sock->ssl) > 0);
+}
+
 static bool read_exact(UvTlsSocket *sock, uint8_t *dest, size_t count, int timeout_ms)
 {
     size_t filled = 0;

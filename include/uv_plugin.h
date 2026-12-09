@@ -27,6 +27,7 @@ typedef struct {
     RemminaProtocolWidget *gp;
     GtkWidget *drawing_area;
     UvSession *session;
+    cairo_surface_t *display_surface; /* GTK-thread-only front buffer */
 
     int remote_width;
     int remote_height;

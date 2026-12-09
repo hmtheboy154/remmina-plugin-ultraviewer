@@ -36,6 +36,8 @@ void uv_tls_close(UvTlsSocket *sock);
 
 int uv_tls_get_fd(UvTlsSocket *sock);
 
+bool uv_tls_has_pending(UvTlsSocket *sock);
+
 bool uv_tls_write_raw(UvTlsSocket *sock, const uint8_t *data, size_t len);
 
 bool uv_tls_write_frame(UvTlsSocket *sock, const uint8_t *payload, size_t len);

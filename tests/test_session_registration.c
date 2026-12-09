@@ -1,5 +1,6 @@
 #include "uv_session.h"
 #include "uv_crypto.h"
+#undef NDEBUG
 #include <assert.h>
 
 enum Scenario {

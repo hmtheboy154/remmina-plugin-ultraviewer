@@ -674,20 +674,28 @@ static void test_screen_jpeg_atlas_bounds(void)
     assert(r->main_pixels[6] == 0);
     assert(r->main_pixels[6 * (r->main_stride / 4)] == 0);
 
-    /* 3. Corrupt JPEG must not crash/exit the process */
+    /* 3. Corrupt JPEG must fail atomically without crashing or poisoning cache */
     const uint8_t bad_jpeg[] = { 0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x01, 0xDE, 0xAD };
     uint8_t valid_rect[8];
     uv_write_u16_le(valid_rect + 0, 0);
     uv_write_u16_le(valid_rect + 2, 0);
     uv_write_u16_le(valid_rect + 4, 8);
     uv_write_u16_le(valid_rect + 6, 8);
+    uint8_t valid_cache[12];
+    uv_write_u16_le(valid_cache + 0, 0);
+    uv_write_u16_le(valid_cache + 2, 0);
+    uv_write_u16_le(valid_cache + 4, 8);
+    uv_write_u16_le(valid_cache + 6, 8);
+    uv_write_u32_le(valid_cache + 8, 9999);
 
     parts = g_array_new(FALSE, FALSE, sizeof(UvPart));
     build_screen_frame_parts(parts, 3, bad_jpeg, sizeof(bad_jpeg),
-                             valid_rect, sizeof(valid_rect), NULL, 0);
-    assert(uv_screen_apply_frame(r, parts, NULL));
+                             valid_rect, sizeof(valid_rect), valid_cache, sizeof(valid_cache));
+    assert(!uv_screen_apply_frame(r, parts, NULL));
     g_array_free(parts, TRUE);
     assert(!uv_screen_take_damage(r, &dx, &dy, &dw, &dh));
+    assert(g_hash_table_size(r->cache) == 0);
+    assert(r->last_frame_number == 2);
 
     /* 4. Out-of-bounds Part 10 cache additions must be ignored safely */
     uint8_t bad_cache[3 * 12];
@@ -717,9 +725,108 @@ static void test_screen_jpeg_atlas_bounds(void)
     assert(!uv_screen_take_damage(r, &dx, &dy, &dw, &dh));
     assert(g_hash_table_size(r->cache) == 0);
 
+    /* 5. Tall Windows JPEG atlas (32x19904 > UV_MAX_SCREEN_DIM) must decode and paint */
+    unsigned char *tall_jpeg = NULL;
+    unsigned long tall_jpeg_len = 0;
+    encode_solid_jpeg(32, 19904, 0x20, 0xD0, 0x40, &tall_jpeg, &tall_jpeg_len);
+    assert(tall_jpeg != NULL && tall_jpeg_len > 2);
+
+    uint8_t tall_rect[8];
+    uv_write_u16_le(tall_rect + 0, 16);
+    uv_write_u16_le(tall_rect + 2, 16);
+    uv_write_u16_le(tall_rect + 4, 32);
+    uv_write_u16_le(tall_rect + 6, 32);
+
+    parts = g_array_new(FALSE, FALSE, sizeof(UvPart));
+    build_screen_frame_parts(parts, 5, tall_jpeg, tall_jpeg_len,
+                             tall_rect, sizeof(tall_rect), NULL, 0);
+    assert(uv_screen_apply_frame(r, parts, NULL));
+    g_array_free(parts, TRUE);
+    free(tall_jpeg);
+
+    assert(uv_screen_take_damage(r, &dx, &dy, &dw, &dh));
+    assert(dx == 16 && dy == 16 && dw == 32 && dh == 32);
+    uint32_t pg = r->main_pixels[16 * (r->main_stride / 4) + 16];
+    assert(((pg >> 8) & 0xFF) > 0xA0);
+    assert(((pg >> 16) & 0xFF) < 0x50);
+
+    /* 6. Native post-loop tile cache trim timing (regression for mid-loop desync) */
+    uint8_t fill_cache[UV_MAX_CACHE_ENTRIES * 12];
+    for (int i = 0; i < UV_MAX_CACHE_ENTRIES; i++) {
+        uint8_t *rec = fill_cache + (size_t)i * 12;
+        uv_write_u16_le(rec + 0, 0);
+        uv_write_u16_le(rec + 2, 0);
+        uv_write_u16_le(rec + 4, 16);
+        uv_write_u16_le(rec + 6, 16);
+        uv_write_u32_le(rec + 8, (uint32_t)(i + 1)); /* hashes 1..1000 */
+    }
+    parts = g_array_new(FALSE, FALSE, sizeof(UvPart));
+    build_screen_frame_parts(parts, 6, NULL, 0, NULL, 0, fill_cache, sizeof(fill_cache));
+    assert(uv_screen_apply_frame(r, parts, NULL));
+    g_array_free(parts, TRUE);
+    assert(g_hash_table_size(r->cache) == UV_MAX_CACHE_ENTRIES);
+
+    /* Add 5 new hashes (1001..1005) AND repeat oldest hash 1 in the SAME frame.
+     * Post-loop trimming keeps hash 1 present during the loop so it is skipped,
+     * then trims 1..5 at the end — leaving hash 6 intact in the cache! */
+    uint8_t overlap_cache[6 * 12];
+    const int32_t overlap_hashes[6] = { 1001, 1002, 1003, 1004, 1005, 1 };
+    for (int i = 0; i < 6; i++) {
+        uint8_t *rec = overlap_cache + (size_t)i * 12;
+        uv_write_u16_le(rec + 0, 0);
+        uv_write_u16_le(rec + 2, 0);
+        uv_write_u16_le(rec + 4, 16);
+        uv_write_u16_le(rec + 6, 16);
+        uv_write_u32_le(rec + 8, (uint32_t)overlap_hashes[i]);
+    }
+    parts = g_array_new(FALSE, FALSE, sizeof(UvPart));
+    build_screen_frame_parts(parts, 7, NULL, 0, NULL, 0, overlap_cache, sizeof(overlap_cache));
+    assert(uv_screen_apply_frame(r, parts, NULL));
+    g_array_free(parts, TRUE);
+    assert(g_hash_table_size(r->cache) == UV_MAX_CACHE_ENTRIES);
+    assert(!g_hash_table_contains(r->cache, GINT_TO_POINTER(1)));
+    assert(!g_hash_table_contains(r->cache, GINT_TO_POINTER(5)));
+    assert(g_hash_table_contains(r->cache, GINT_TO_POINTER(6)));
+    assert(g_hash_table_contains(r->cache, GINT_TO_POINTER(1005)));
+
+    /* 7. Incremental display surface sync (decoupled GTK front buffer) */
+    cairo_surface_t *display = NULL;
+    bool synced = uv_screen_sync_surface(r, &display, &dx, &dy, &dw, &dh);
+    assert(synced);
+    assert(display != NULL);
+    assert(dx == 0 && dy == 0 && dw == 64 && dh == 64);
+    assert(cairo_image_surface_get_width(display) == 64);
+    assert(cairo_image_surface_get_height(display) == 64);
+    uint32_t *disp_px = (uint32_t *)cairo_image_surface_get_data(display);
+    int disp_stride = cairo_image_surface_get_stride(display) / 4;
+    assert(disp_px[16 * disp_stride + 16] == r->main_pixels[16 * (r->main_stride / 4) + 16]);
+    /* No new damage -> sync returns false */
+    synced = uv_screen_sync_surface(r, &display, &dx, &dy, &dw, &dh);
+    assert(!synced);
+
+    /* Apply a small dirty update and verify incremental sync */
+    uint8_t small_rect[8];
+    uv_write_u16_le(small_rect + 0, 48);
+    uv_write_u16_le(small_rect + 2, 48);
+    uv_write_u16_le(small_rect + 4, 16);
+    uv_write_u16_le(small_rect + 6, 16);
+    parts = g_array_new(FALSE, FALSE, sizeof(UvPart));
+    build_screen_frame_parts(parts, 8, jpeg_buf, jpeg_len,
+                             small_rect, sizeof(small_rect), NULL, 0);
+    bool applied = uv_screen_apply_frame(r, parts, NULL);
+    assert(applied);
+    g_array_free(parts, TRUE);
+
+    synced = uv_screen_sync_surface(r, &display, &dx, &dy, &dw, &dh);
+    assert(synced);
+    assert(dx == 48 && dy == 48 && dw == 16 && dh == 16);
+    disp_px = (uint32_t *)cairo_image_surface_get_data(display);
+    assert(((disp_px[48 * disp_stride + 48] >> 16) & 0xFF) > 0xB0);
+
+    cairo_surface_destroy(display);
     free(jpeg_buf);
     uv_screen_renderer_free(r);
-    printf("[✓] JPEG atlas bounds & cache addition validation verified.\n");
+    printf("[✓] JPEG atlas bounds, tall atlas, cache timing & surface sync verified.\n");
 }
 
 static void test_screen_reinit(void)
