@@ -75,8 +75,22 @@ struct _UvSession {
     bool sound_enabled;
     UvFileTransferManager *ft_mgr;
 
-    /* Outgoing Queue */
+    /* Outgoing Queue & Mouse Coalescing */
     GAsyncQueue *outbound_queue;
+    GByteArray *tx_batch;
+    uint8_t partner_ip_rev[4];
+    bool has_partner_ip_rev;
+
+    GMutex input_mutex;
+    bool pending_mouse_move;
+    int pending_mouse_x;
+    int pending_mouse_y;
+    uint16_t pending_mouse_flags;
+    bool has_last_sent_mouse;
+    int last_sent_mouse_x;
+    int last_sent_mouse_y;
+    uint16_t last_sent_mouse_flags;
+    gint64 last_mouse_send_time;
 
     /* Timers */
     gint64 last_relay_ping_time;
@@ -114,6 +128,10 @@ void uv_session_stop(UvSession *session);
 void uv_session_captcha_keepalive(gpointer user_data);
 
 void uv_session_queue_outbound(UvSession *session, bool format_flag, const uint8_t *payload, size_t len);
+
+void uv_session_queue_mouse_move(UvSession *session, int x, int y, uint16_t flags);
+
+void uv_session_flush_mouse_move(UvSession *session);
 
 void uv_session_send_chat(UvSession *session, const char *text);
 

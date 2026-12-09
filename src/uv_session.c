@@ -18,6 +18,9 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <sys/socket.h>
+#include <arpa/inet.h>
+
+#define UV_MOUSE_COALESCE_INTERVAL_US 8000 /* 125 Hz max mouse move rate */
 
 typedef struct {
     bool format_flag;
@@ -85,6 +88,8 @@ UvSession *uv_session_new(const char *partner_id,
     session->callback_data = user_data;
 
     session->outbound_queue = g_async_queue_new_full(free_outbound_msg);
+    session->tx_batch = g_byte_array_sized_new(4096);
+    g_mutex_init(&session->input_mutex);
     session->cursor_mgr = uv_cursor_manager_new();
     session->audio = uv_audio_new();
     session->sound_enabled = true;
@@ -130,6 +135,11 @@ void uv_session_free(UvSession *session)
         g_async_queue_unref(session->outbound_queue);
         session->outbound_queue = NULL;
     }
+    if (session->tx_batch) {
+        g_byte_array_unref(session->tx_batch);
+        session->tx_batch = NULL;
+    }
+    g_mutex_clear(&session->input_mutex);
     if (session->wake_pipe[0] >= 0) {
         close(session->wake_pipe[0]);
         close(session->wake_pipe[1]);
@@ -138,6 +148,16 @@ void uv_session_free(UvSession *session)
     }
 
     g_free(session);
+}
+
+static void wake_worker(UvSession *session)
+{
+    if (session->wake_pipe[1] >= 0) {
+        uint8_t b = 1;
+        if (write(session->wake_pipe[1], &b, 1) < 0) {
+            /* ignore */
+        }
+    }
 }
 
 void uv_session_queue_outbound(UvSession *session, bool format_flag, const uint8_t *payload, size_t len)
@@ -150,12 +170,66 @@ void uv_session_queue_outbound(UvSession *session, bool format_flag, const uint8
     msg->len = len;
 
     g_async_queue_push(session->outbound_queue, msg);
+    wake_worker(session);
+}
 
-    /* Wake worker poll */
-    if (session->wake_pipe[1] >= 0) {
-        uint8_t b = 1;
-        if (write(session->wake_pipe[1], &b, 1) < 0) {
-            /* ignore */
+void uv_session_queue_mouse_move(UvSession *session, int x, int y, uint16_t flags)
+{
+    if (!session || !session->running) return;
+
+    bool should_wake = false;
+    g_mutex_lock(&session->input_mutex);
+    if (!session->pending_mouse_move &&
+        session->has_last_sent_mouse &&
+        session->last_sent_mouse_x == x &&
+        session->last_sent_mouse_y == y &&
+        session->last_sent_mouse_flags == flags) {
+        g_mutex_unlock(&session->input_mutex);
+        return;
+    }
+    if (!session->pending_mouse_move) {
+        should_wake = true;
+    }
+    session->pending_mouse_move = true;
+    session->pending_mouse_x = x;
+    session->pending_mouse_y = y;
+    session->pending_mouse_flags = flags;
+    g_mutex_unlock(&session->input_mutex);
+
+    if (should_wake) {
+        wake_worker(session);
+    }
+}
+
+void uv_session_flush_mouse_move(UvSession *session)
+{
+    if (!session || !session->running) return;
+
+    bool have_move = false;
+    int x = 0, y = 0;
+    uint16_t flags = 0;
+
+    g_mutex_lock(&session->input_mutex);
+    if (session->pending_mouse_move) {
+        have_move = true;
+        x = session->pending_mouse_x;
+        y = session->pending_mouse_y;
+        flags = session->pending_mouse_flags;
+        session->pending_mouse_move = false;
+        session->has_last_sent_mouse = true;
+        session->last_sent_mouse_x = x;
+        session->last_sent_mouse_y = y;
+        session->last_sent_mouse_flags = flags;
+        session->last_mouse_send_time = g_get_monotonic_time();
+    }
+    g_mutex_unlock(&session->input_mutex);
+
+    if (have_move) {
+        char move_str[96];
+        int len = snprintf(move_str, sizeof(move_str), "8|||512|||%u|||%d|||%d",
+                           (unsigned int)flags, x, y);
+        if (len > 0) {
+            uv_session_queue_outbound(session, false, (const uint8_t *)move_str, (size_t)len);
         }
     }
 }
@@ -249,23 +323,78 @@ bool uv_session_refresh_screen(UvSession *session)
     return true;
 }
 
+static void append_forward_frame(UvSession *session, bool format_flag,
+                                 const uint8_t *payload, size_t len)
+{
+    if (!session->has_partner_ip_rev || len > UV_MAX_FRAME_SIZE - 8) return;
+    if (!session->tx_batch) {
+        session->tx_batch = g_byte_array_sized_new(4096);
+    }
+
+    uint8_t hdr[12];
+    uv_write_u32_le(hdr, (uint32_t)(8 + len));
+    hdr[4] = 0x00;
+    hdr[5] = format_flag ? 0x01 : 0x00;
+    hdr[6] = session->partner_ip_rev[0];
+    hdr[7] = session->partner_ip_rev[1];
+    hdr[8] = session->partner_ip_rev[2];
+    hdr[9] = session->partner_ip_rev[3];
+    uv_write_u16_le(hdr + 10, session->partner_lookup.target_port);
+
+    g_byte_array_append(session->tx_batch, hdr, sizeof(hdr));
+    if (len > 0 && payload) {
+        g_byte_array_append(session->tx_batch, payload, (guint)len);
+    }
+}
+
 static void drain_outbound_queue(UvSession *session)
 {
     if (!session->relay_sock || !session->connected) return;
 
+    if (session->tx_batch) {
+        g_byte_array_set_size(session->tx_batch, 0);
+    }
+
+    /* Flush coalesced mouse move when interval has elapsed */
+    gint64 now = g_get_monotonic_time();
+    bool send_move = false;
+    int mx = 0, my = 0;
+    uint16_t mflags = 0;
+
+    g_mutex_lock(&session->input_mutex);
+    if (session->pending_mouse_move &&
+        (now - session->last_mouse_send_time >= UV_MOUSE_COALESCE_INTERVAL_US)) {
+        send_move = true;
+        mx = session->pending_mouse_x;
+        my = session->pending_mouse_y;
+        mflags = session->pending_mouse_flags;
+        session->pending_mouse_move = false;
+        session->has_last_sent_mouse = true;
+        session->last_sent_mouse_x = mx;
+        session->last_sent_mouse_y = my;
+        session->last_sent_mouse_flags = mflags;
+        session->last_mouse_send_time = now;
+    }
+    g_mutex_unlock(&session->input_mutex);
+
+    if (send_move) {
+        char move_str[96];
+        int len = snprintf(move_str, sizeof(move_str), "8|||512|||%u|||%d|||%d",
+                           (unsigned int)mflags, mx, my);
+        if (len > 0) {
+            append_forward_frame(session, false, (const uint8_t *)move_str, (size_t)len);
+        }
+    }
+
     OutboundMsg *msg = NULL;
     while ((msg = g_async_queue_try_pop(session->outbound_queue)) != NULL) {
-        uint8_t *env = NULL;
-        size_t env_len = 0;
-        if (uv_forward_envelope_encode(session->partner_lookup.partner_ip,
-                                       session->partner_lookup.target_port,
-                                       msg->format_flag,
-                                       msg->payload, msg->len,
-                                       &env, &env_len)) {
-            uv_tls_write_frame(session->relay_sock, env, env_len);
-            g_free(env);
-        }
+        append_forward_frame(session, msg->format_flag, msg->payload, msg->len);
         free_outbound_msg(msg);
+    }
+
+    if (session->tx_batch && session->tx_batch->len > 0) {
+        uv_tls_write_raw(session->relay_sock, session->tx_batch->data, session->tx_batch->len);
+        g_byte_array_set_size(session->tx_batch, 0);
     }
 }
 
@@ -389,6 +518,19 @@ static gpointer uv_session_worker(gpointer user_data)
         return NULL;
     }
 
+    /* Cache reversed partner IPv4 bytes once for fast outbound framing */
+    {
+        struct in_addr addr;
+        if (inet_pton(AF_INET, session->partner_lookup.partner_ip, &addr) == 1) {
+            uint32_t net = (uint32_t)addr.s_addr;
+            session->partner_ip_rev[0] = (uint8_t)((net >> 24) & 0xFF);
+            session->partner_ip_rev[1] = (uint8_t)((net >> 16) & 0xFF);
+            session->partner_ip_rev[2] = (uint8_t)((net >> 8) & 0xFF);
+            session->partner_ip_rev[3] = (uint8_t)(net & 0xFF);
+            session->has_partner_ip_rev = true;
+        }
+    }
+
     /* 4. Connect Relay Channel */
     const char *relay_host = session->partner_lookup.relay_hostname[0] ?
                              session->partner_lookup.relay_hostname : UV_DEFAULT_COMMAND_HOST;
@@ -444,7 +586,20 @@ static gpointer uv_session_worker(gpointer user_data)
         pfds[2].fd = session->wake_pipe[0];
         pfds[2].events = POLLIN;
 
-        poll(pfds, 3, 200);
+        int poll_timeout_ms = 200;
+        g_mutex_lock(&session->input_mutex);
+        if (session->pending_mouse_move) {
+            gint64 elapsed = g_get_monotonic_time() - session->last_mouse_send_time;
+            if (elapsed >= UV_MOUSE_COALESCE_INTERVAL_US) {
+                poll_timeout_ms = 0;
+            } else {
+                poll_timeout_ms = (int)((UV_MOUSE_COALESCE_INTERVAL_US - elapsed + 999) / 1000);
+                if (poll_timeout_ms < 1) poll_timeout_ms = 1;
+            }
+        }
+        g_mutex_unlock(&session->input_mutex);
+
+        poll(pfds, 3, poll_timeout_ms);
         if (!session->running) break;
 
         now = g_get_monotonic_time();
@@ -458,13 +613,19 @@ static gpointer uv_session_worker(gpointer user_data)
         /* Drain any queued outbound messages */
         drain_outbound_queue(session);
 
-        /* Read relay socket */
-        if ((pfds[0].revents & POLLIN) || (session->relay_sock && SSL_pending(session->relay_sock->ssl) > 0)) {
+        /* Read relay socket (drain up to 16 buffered TLS frames per wake) */
+        for (int batch = 0;
+             batch < 16 && session->running &&
+             ((batch == 0 && (pfds[0].revents & POLLIN)) ||
+              (session->relay_sock && SSL_pending(session->relay_sock->ssl) > 0));
+             batch++) {
             uint8_t *payload = NULL;
             size_t payload_len = 0;
-            if (uv_tls_read_frame(session->relay_sock, &payload, &payload_len, 5000, NULL)) {
-                UvEnvelope env;
-                if (uv_envelope_decode(payload, payload_len, &env)) {
+            if (!uv_tls_read_frame(session->relay_sock, &payload, &payload_len, 5000, NULL)) {
+                break;
+            }
+            UvEnvelope env;
+            if (uv_envelope_decode(payload, payload_len, &env)) {
                     if (env.type == UV_ENVELOPE_FORWARD && env.payload_len > 0) {
                         GArray *parts = NULL;
                         if (uv_multipart_decode(env.payload, env.payload_len, &parts) && parts->len > 0) {
@@ -643,8 +804,7 @@ static gpointer uv_session_worker(gpointer user_data)
                         }
                     }
                 }
-                g_free(payload);
-            }
+            g_free(payload);
         }
 
         /* Read command socket (drain keepalives) */

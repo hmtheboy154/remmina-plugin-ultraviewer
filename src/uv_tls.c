@@ -14,6 +14,8 @@
 #include "uv_wire.h"
 #include <sys/types.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <netdb.h>
 #include <unistd.h>
 #include <fcntl.h>
@@ -100,6 +102,11 @@ static int connect_tcp_with_timeout(const char *host, uint16_t port, int timeout
     }
 
     freeaddrinfo(res);
+    if (fd >= 0) {
+        int one = 1;
+        setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+        setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+    }
     return fd;
 }
 
@@ -322,9 +329,33 @@ bool uv_tls_read_frame(UvTlsSocket *sock, uint8_t **out_payload, size_t *out_len
     return true;
 }
 
+bool uv_tls_write_raw(UvTlsSocket *sock, const uint8_t *data, size_t len)
+{
+    if (!sock || !sock->ssl || (!data && len > 0)) return false;
+
+    size_t written = 0;
+    while (written < len) {
+        int r = SSL_write(sock->ssl, data + written, (int)(len - written));
+        if (r <= 0) {
+            return false;
+        }
+        written += (size_t)r;
+    }
+    return true;
+}
+
 bool uv_tls_write_frame(UvTlsSocket *sock, const uint8_t *payload, size_t len)
 {
-    if (!sock || !sock->ssl) return false;
+    if (!sock || !sock->ssl || len > UV_MAX_FRAME_SIZE) return false;
+
+    if (len <= 508) {
+        uint8_t stack_buf[512];
+        uv_write_u32_le(stack_buf, (uint32_t)len);
+        if (len > 0 && payload) {
+            memcpy(stack_buf + 4, payload, len);
+        }
+        return uv_tls_write_raw(sock, stack_buf, 4 + len);
+    }
 
     uint8_t *frame = NULL;
     size_t frame_len = 0;
@@ -332,16 +363,7 @@ bool uv_tls_write_frame(UvTlsSocket *sock, const uint8_t *payload, size_t len)
         return false;
     }
 
-    size_t written = 0;
-    while (written < frame_len) {
-        int r = SSL_write(sock->ssl, frame + written, (int)(frame_len - written));
-        if (r <= 0) {
-            g_free(frame);
-            return false;
-        }
-        written += (size_t)r;
-    }
-
+    bool ok = uv_tls_write_raw(sock, frame, frame_len);
     g_free(frame);
-    return true;
+    return ok;
 }

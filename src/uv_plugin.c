@@ -319,13 +319,7 @@ static gboolean remmina_plugin_ultraviewer_on_motion(GtkWidget *widget, GdkEvent
     uv_transform_coords(gpdata, event->x, event->y, &x, &y);
     uint16_t flags = uv_get_mouse_flags(event->state, 0);
 
-    uint8_t *payload = NULL;
-    size_t len = 0;
-    if (uv_encode_mouse_move(x, y, flags, &payload, &len)) {
-        uv_session_queue_outbound(gpdata->session, false, payload, len);
-        g_free(payload);
-    }
-
+    uv_session_queue_mouse_move(gpdata->session, x, y, flags);
     return TRUE;
 }
 
@@ -354,6 +348,7 @@ static gboolean remmina_plugin_ultraviewer_on_button(GtkWidget *widget, GdkEvent
     }
 
     if (msg != 0) {
+        uv_session_flush_mouse_move(gpdata->session);
         uint8_t *payload = NULL;
         size_t len = 0;
         if (uv_encode_mouse_button(msg, x, y, flags, &payload, &len)) {
@@ -386,6 +381,7 @@ static gboolean remmina_plugin_ultraviewer_on_scroll(GtkWidget *widget, GdkEvent
     }
 
     if (delta != 0) {
+        uv_session_flush_mouse_move(gpdata->session);
         uint8_t *payload = NULL;
         size_t len = 0;
         if (uv_encode_mouse_wheel(delta, x, y, flags, &payload, &len)) {
