@@ -19,7 +19,9 @@ typedef struct UvAudio UvAudio;
 
 UvAudio *uv_audio_new(void);
 void uv_audio_decode_and_play(UvAudio *audio, const uint8_t *g722_data, size_t len);
+void uv_audio_decode_discard(UvAudio *audio, const uint8_t *g722_data, size_t len);
 void uv_audio_play_silence(UvAudio *audio, size_t pcm_bytes);
+void uv_audio_clear_queue(UvAudio *audio);
 void uv_audio_free(UvAudio *audio);
 
 size_t uv_g722_decode(const uint8_t *input, size_t in_len, int16_t *output, size_t out_capacity);

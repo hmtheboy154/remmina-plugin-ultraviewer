@@ -35,6 +35,13 @@ typedef struct {
     Band band[2];
 } G722Decoder;
 
+static inline int16_t sat_i64_to_i16(int64_t v)
+{
+    if (v < INT16_MIN) return INT16_MIN;
+    if (v > INT16_MAX) return INT16_MAX;
+    return (int16_t)v;
+}
+
 static inline int32_t sat(int32_t v)
 {
     if (v < -32768) return -32768;
@@ -171,8 +178,11 @@ static void g722_decode_byte(G722Decoder *dec, uint8_t code_b, int16_t out_sampl
         xout2 += (int64_t)dec->x[2 * tap] * (int64_t)QMF[tap];
         xout1 += (int64_t)dec->x[2 * tap + 1] * (int64_t)QMF[11 - tap];
     }
-    out_samples[0] = (int16_t)(xout1 >> 11);
-    out_samples[1] = (int16_t)(xout2 >> 11);
+    /* ITU-T G.722 / WebRTC / SpanDSP output saturation prevents loud stereo
+     * peaks from wrapping modulo 2^16 into full-scale digital clicks/pops.
+     * This affects emitted PCM only and never alters ADPCM predictor state. */
+    out_samples[0] = sat_i64_to_i16(xout1 >> 11);
+    out_samples[1] = sat_i64_to_i16(xout2 >> 11);
 }
 
 size_t uv_g722_decode(const uint8_t *input, size_t in_len, int16_t *output, size_t out_capacity)
@@ -186,6 +196,14 @@ size_t uv_g722_decode(const uint8_t *input, size_t in_len, int16_t *output, size
     return in_len * 2;
 }
 
+#define UV_AUDIO_RATE              48000
+#define UV_AUDIO_CHANNELS          2
+#define UV_AUDIO_BYTES_PER_FRAME   (UV_AUDIO_CHANNELS * 2) /* S16LE stereo */
+#define UV_AUDIO_BYTES_PER_SEC     (UV_AUDIO_RATE * UV_AUDIO_BYTES_PER_FRAME)
+#define UV_AUDIO_TARGET_LATENCY_MS 120
+#define UV_AUDIO_MAX_QUEUE_BYTES   (UV_AUDIO_BYTES_PER_SEC * 350 / 1000)
+#define UV_AUDIO_MAX_QUEUE_PACKETS 32
+
 typedef struct {
     uint8_t *data;
     size_t len;
@@ -193,13 +211,27 @@ typedef struct {
 
 struct UvAudio {
     G722Decoder decoder;
-    GAsyncQueue *queue;
-    GMutex start_mutex;
+    GMutex lock;
+    GCond cond;
+    GQueue *queue;
+    size_t queued_bytes;
     GThread *worker_thread;
     bool started;
-    volatile bool running;
-    pa_simple *pa;
+    bool failed;
+    bool running;
 };
+
+static void free_queued_packets_locked(UvAudio *audio)
+{
+    while (!g_queue_is_empty(audio->queue)) {
+        AudioPacket *p = (AudioPacket *)g_queue_pop_head(audio->queue);
+        if (p) {
+            g_free(p->data);
+            g_free(p);
+        }
+    }
+    audio->queued_bytes = 0;
+}
 
 static gpointer audio_playback_worker(gpointer user_data)
 {
@@ -207,87 +239,124 @@ static gpointer audio_playback_worker(gpointer user_data)
 
     pa_sample_spec ss;
     ss.format = PA_SAMPLE_S16LE;
-    ss.rate = 48000;
-    ss.channels = 2;
+    ss.rate = UV_AUDIO_RATE;
+    ss.channels = UV_AUDIO_CHANNELS;
+
+    /* Explicit ~120 ms target buffer prevents PipeWire-Pulse micro-underruns
+     * under network jitter while keeping audio tightly synced with video. */
+    pa_buffer_attr attr;
+    attr.maxlength = (uint32_t)-1;
+    attr.tlength   = (uint32_t)(UV_AUDIO_BYTES_PER_SEC * UV_AUDIO_TARGET_LATENCY_MS / 1000);
+    attr.prebuf    = (uint32_t)-1;
+    attr.minreq    = (uint32_t)-1;
+    attr.fragsize  = (uint32_t)-1;
 
     int error = 0;
-    pa_simple *pa = pa_simple_new(NULL, "Remmina", PA_STREAM_PLAYBACK, NULL, "UltraViewer Audio", &ss, NULL, NULL, &error);
+    pa_simple *pa = pa_simple_new(NULL, "Remmina", PA_STREAM_PLAYBACK, NULL,
+                                  "UltraViewer Audio", &ss, NULL, &attr, &error);
     if (!pa) {
         g_warning("[uv_audio] PulseAudio playback init failed: %s", pa_strerror(error));
+        g_mutex_lock(&audio->lock);
+        audio->failed = true;
+        free_queued_packets_locked(audio);
+        g_mutex_unlock(&audio->lock);
         return NULL;
     }
-    audio->pa = pa;
 
-    while (audio->running) {
-        AudioPacket *pkt = (AudioPacket *)g_async_queue_pop(audio->queue);
-        if (!pkt) continue;
-        if (!audio->running || !pkt->data || pkt->len == 0) {
-            g_free(pkt->data);
-            g_free(pkt);
-            if (!audio->running) break;
-            continue;
+    while (true) {
+        g_mutex_lock(&audio->lock);
+        while (audio->running && g_queue_is_empty(audio->queue)) {
+            g_cond_wait(&audio->cond, &audio->lock);
         }
+        if (!audio->running) {
+            g_mutex_unlock(&audio->lock);
+            break;
+        }
+        AudioPacket *pkt = (AudioPacket *)g_queue_pop_head(audio->queue);
+        if (pkt) {
+            audio->queued_bytes = (audio->queued_bytes >= pkt->len) ? (audio->queued_bytes - pkt->len) : 0;
+        }
+        g_mutex_unlock(&audio->lock);
 
-        pa_simple_write(pa, pkt->data, pkt->len, &error);
+        if (!pkt) continue;
+
+        int rc = 0;
+        if (pkt->data && pkt->len > 0) {
+            rc = pa_simple_write(pa, pkt->data, pkt->len, &error);
+        }
         g_free(pkt->data);
         g_free(pkt);
+
+        if (rc < 0) {
+            g_warning("[uv_audio] PulseAudio write failed: %s", pa_strerror(error));
+            g_mutex_lock(&audio->lock);
+            audio->failed = true;
+            free_queued_packets_locked(audio);
+            g_mutex_unlock(&audio->lock);
+            break;
+        }
     }
 
-    pa_simple_drain(pa, NULL);
+    pa_simple_flush(pa, NULL);
     pa_simple_free(pa);
-    audio->pa = NULL;
     return NULL;
-}
-
-static void ensure_audio_started(UvAudio *audio)
-{
-    g_mutex_lock(&audio->start_mutex);
-    if (audio->running && !audio->started) {
-        audio->started = true;
-        audio->worker_thread = g_thread_new("uv_audio", audio_playback_worker, audio);
-    }
-    g_mutex_unlock(&audio->start_mutex);
 }
 
 UvAudio *uv_audio_new(void)
 {
     UvAudio *audio = g_new0(UvAudio, 1);
     g722_init(&audio->decoder);
-    g_mutex_init(&audio->start_mutex);
-    audio->queue = g_async_queue_new();
+    g_mutex_init(&audio->lock);
+    g_cond_init(&audio->cond);
+    audio->queue = g_queue_new();
     audio->running = true;
     return audio;
 }
 
 static void queue_audio_data_take(UvAudio *audio, uint8_t *owned_data, size_t len)
 {
-    if (!audio || !audio->running || !owned_data || len == 0) {
+    len &= ~(size_t)(UV_AUDIO_BYTES_PER_FRAME - 1);
+    if (!audio || !owned_data || len == 0) {
         g_free(owned_data);
         return;
     }
 
-    ensure_audio_started(audio);
+    g_mutex_lock(&audio->lock);
+    if (!audio->running || audio->failed) {
+        g_mutex_unlock(&audio->lock);
+        g_free(owned_data);
+        return;
+    }
 
-    /* Drop old audio packets if queue grows over ~250ms (48KB) */
-    while (g_async_queue_length(audio->queue) > 8) {
-        AudioPacket *old = (AudioPacket *)g_async_queue_try_pop(audio->queue);
+    if (!audio->started) {
+        audio->started = true;
+        audio->worker_thread = g_thread_new("uv_audio", audio_playback_worker, audio);
+    }
+
+    /* Drop oldest packets only when backlog genuinely exceeds ~350 ms */
+    while (!g_queue_is_empty(audio->queue) &&
+           (audio->queued_bytes + len > UV_AUDIO_MAX_QUEUE_BYTES ||
+            g_queue_get_length(audio->queue) >= UV_AUDIO_MAX_QUEUE_PACKETS)) {
+        AudioPacket *old = (AudioPacket *)g_queue_pop_head(audio->queue);
         if (old) {
+            audio->queued_bytes = (audio->queued_bytes >= old->len) ? (audio->queued_bytes - old->len) : 0;
             g_free(old->data);
             g_free(old);
-        } else {
-            break;
         }
     }
 
     AudioPacket *pkt = g_new0(AudioPacket, 1);
     pkt->data = owned_data;
     pkt->len = len;
-    g_async_queue_push(audio->queue, pkt);
+    g_queue_push_tail(audio->queue, pkt);
+    audio->queued_bytes += len;
+    g_cond_signal(&audio->cond);
+    g_mutex_unlock(&audio->lock);
 }
 
 void uv_audio_decode_and_play(UvAudio *audio, const uint8_t *g722_data, size_t len)
 {
-    if (!audio || !audio->running || !g722_data || len == 0) return;
+    if (!audio || !g722_data || len == 0) return;
 
     if (len > 64 * 1024) return;
 
@@ -302,40 +371,56 @@ void uv_audio_decode_and_play(UvAudio *audio, const uint8_t *g722_data, size_t l
     queue_audio_data_take(audio, (uint8_t *)pcm, pcm_bytes);
 }
 
+void uv_audio_decode_discard(UvAudio *audio, const uint8_t *g722_data, size_t len)
+{
+    if (!audio || !g722_data || len == 0 || len > 64 * 1024) return;
+
+    int16_t scratch[2];
+    for (size_t idx = 0; idx < len; idx++) {
+        g722_decode_byte(&audio->decoder, g722_data[idx], scratch);
+    }
+}
+
 void uv_audio_play_silence(UvAudio *audio, size_t pcm_bytes)
 {
-    if (!audio || !audio->running || pcm_bytes == 0) return;
+    if (!audio || pcm_bytes == 0) return;
     if (pcm_bytes > 256 * 1024) pcm_bytes = 256 * 1024;
+    pcm_bytes &= ~(size_t)(UV_AUDIO_BYTES_PER_FRAME - 1);
+    if (pcm_bytes == 0) return;
 
     uint8_t *zeros = g_malloc0(pcm_bytes);
     queue_audio_data_take(audio, zeros, pcm_bytes);
+}
+
+void uv_audio_clear_queue(UvAudio *audio)
+{
+    if (!audio) return;
+    g_mutex_lock(&audio->lock);
+    free_queued_packets_locked(audio);
+    g_mutex_unlock(&audio->lock);
 }
 
 void uv_audio_free(UvAudio *audio)
 {
     if (!audio) return;
 
-    g_mutex_lock(&audio->start_mutex);
+    g_mutex_lock(&audio->lock);
     audio->running = false;
     GThread *worker = audio->worker_thread;
     audio->worker_thread = NULL;
-    g_mutex_unlock(&audio->start_mutex);
+    g_cond_broadcast(&audio->cond);
+    g_mutex_unlock(&audio->lock);
 
     if (worker) {
-        /* Wake worker blocked in g_async_queue_pop() */
-        AudioPacket *sentinel = g_new0(AudioPacket, 1);
-        g_async_queue_push(audio->queue, sentinel);
         g_thread_join(worker);
     }
 
-    while (g_async_queue_length(audio->queue) > 0) {
-        AudioPacket *p = (AudioPacket *)g_async_queue_try_pop(audio->queue);
-        if (p) {
-            g_free(p->data);
-            g_free(p);
-        }
-    }
-    g_async_queue_unref(audio->queue);
-    g_mutex_clear(&audio->start_mutex);
+    g_mutex_lock(&audio->lock);
+    free_queued_packets_locked(audio);
+    g_mutex_unlock(&audio->lock);
+
+    g_queue_free(audio->queue);
+    g_cond_clear(&audio->cond);
+    g_mutex_clear(&audio->lock);
     g_free(audio);
 }

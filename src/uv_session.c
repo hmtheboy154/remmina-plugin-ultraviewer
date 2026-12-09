@@ -277,6 +277,9 @@ void uv_session_toggle_sound(UvSession *session, bool enabled)
 {
     if (!session) return;
     session->sound_enabled = enabled;
+    if (!enabled && session->audio) {
+        uv_audio_clear_queue(session->audio);
+    }
     const char *req = enabled ? "46|||-1" : "46|||0";
     uint8_t *utf16 = NULL;
     size_t len = 0;
@@ -758,10 +761,14 @@ static gpointer uv_session_worker(gpointer user_data)
                                 break;
                             }
                             case 43: { /* G.722 Audio packet */
-                                if (session->sound_enabled && session->audio && parts->len >= 2) {
+                                if (session->audio && parts->len >= 2) {
                                     const UvPart *p1 = &g_array_index(parts, UvPart, 1);
                                     if (p1->len > 0) {
-                                        uv_audio_decode_and_play(session->audio, p1->data, p1->len);
+                                        if (session->sound_enabled) {
+                                            uv_audio_decode_and_play(session->audio, p1->data, p1->len);
+                                        } else {
+                                            uv_audio_decode_discard(session->audio, p1->data, p1->len);
+                                        }
                                     }
                                 }
                                 break;

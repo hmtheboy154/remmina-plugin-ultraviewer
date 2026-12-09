@@ -13,6 +13,7 @@
 #include "uv_file_transfer.h"
 #include "uv_screen.h"
 
+#undef NDEBUG
 #include <assert.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -211,16 +212,27 @@ static void test_clipboard(void)
 
 static void test_audio_g722(void)
 {
-    printf("[*] Testing G.722 audio reference decoder...\n");
+    printf("[*] Testing G.722 audio reference decoder & output saturation...\n");
 
     uint8_t input[39];
     for (int i = 0; i <= 38; i++) input[i] = (uint8_t)i;
     int16_t output[78];
     size_t count = uv_g722_decode(input, 39, output, 78);
     assert(count == 78);
-    assert(output[76] == -28446);
+    /* Sample 76 has raw QMF value +37090; ITU-T / WebRTC saturation clamps to
+     * INT16_MAX instead of wrapping modulo 2^16 into a loud negative spike. */
+    assert(output[76] == INT16_MAX);
+    /* Non-clipping earlier samples stay intact */
+    assert(output[0] == 0 && output[1] == 0);
 
-    printf("[✓] G.722 reference decoder verified.\n");
+    /* Discarding while muted advances G.722 state without starting PulseAudio */
+    UvAudio *audio = uv_audio_new();
+    assert(audio != NULL);
+    uv_audio_decode_discard(audio, input, sizeof(input));
+    uv_audio_clear_queue(audio);
+    uv_audio_free(audio);
+
+    printf("[✓] G.722 decoder & output saturation verified.\n");
 }
 
 static void test_shortcuts_and_clipboard_cmd5(void)
